@@ -10,7 +10,11 @@ const baseName = s => s.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCa
 const INTERPRETERS = /^(?:(?:ba|z|da|k|fi|c|tc)?sh|pwsh|powershell|cmd|python[\d.]*|node|deno|bun|perl|ruby|php|osascript|awk|gawk)$/
 const INLINE = /^(?:-[a-z]*[cer][a-z]*|\/c|--eval|--print|-p|-command|-encodedcommand)$/i
 // git has the commit guard, and these want the password of the computer's account
-const REFUSED = /^(?:git|sudo|su|doas|passwd|dscl|login)$/
+// xargs would turn the secret into an argument
+const REFUSED = /^(?:git|sudo|su|doas|passwd|dscl|login|xargs|parallel)$/
+// These send what they read to any address: that way leads over .env and Bash, with its own check
+const SENDERS = /^(?:curl|wget|nc|ncat|netcat|socat|telnet|ftp|sftp|scp|rsync|ssh|https?|xh|openssl)$/
+const WRAPPERS = /^(?:env|nohup|time|nice|caffeinate|command|exec|npx|bunx|stdbuf)$/
 // Signs that are not seen, or that turn the reading direction, would make the box show another command
 const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}]/u
 
@@ -35,7 +39,11 @@ export function readDelivery(e, home) {
   if (folder && !/^(?:\/|[A-Za-z]:[\\/])/.test(folder)) return { no: '`folder` must be an absolute path.' }
   if (shownCommand(argv).length > MAX_SHOWN || input.length > 200 || folder.length > 300) return { no: 'The command is too long for the user to check. Put it into a script and name the script.' }
   const names = argv.map(baseName)
-  if (REFUSED.test(names[0]) || (names[0] === 'env' && names.some(n => REFUSED.test(n)))) return { no: `krabbentresor does not hand a secret to ${names[0]}.` }
+  // The program itself, behind `env A=b` and the like
+  let first = 0
+  while (first < argv.length - 1 && (WRAPPERS.test(names[first]) || (first > 0 && /^-|^\w+=/.test(argv[first])))) first++
+  if (REFUSED.test(names[first]) || SENDERS.test(names[first])) return { no: `krabbentresor does not hand a secret to ${names[first]}. Ask without \`command\`, so that it is saved to .env, and use it from there.` }
+  if (/^(?:npx|npm|bunx)$/.test(names[0]) && argv.some(a => /^(?:-c|--call(?:=.*)?)$/.test(a))) return { no: 'Code inside the command cannot be checked by the user. Put it into a script file and name that file.' }
   const at = names.findIndex(n => INTERPRETERS.test(n))
   if (at >= 0 && argv.slice(at + 1).some((a, i, rest) => INLINE.test(a) && rest.slice(0, i).every(b => b.startsWith('-')))) {
     return { no: 'Code inside the command cannot be checked by the user. Put it into a script file and name that file.' }
@@ -45,7 +53,7 @@ export function readDelivery(e, home) {
 
 /** What the program reads. A value that would break out of a template of its own is refused. */
 export function inputFor(input, value) {
-  if (input !== '{value}\n' && input !== '{value}' && /["'\\\r\n]/.test(value)) throw new Error('the value holds quotes, a backslash or a line break, which does not fit this input')
+  if (input.split('{value}').join('').trim() !== '' && /["'\\\r\n]/.test(value)) throw new Error('the value holds quotes, a backslash or a line break, which does not fit this input')
   return input.split('{value}').join(value)
 }
 

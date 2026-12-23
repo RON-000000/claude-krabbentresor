@@ -16,12 +16,13 @@ const ask = async ($: any, input: Record<string, unknown>) =>
 // `git` answers check-ignore with `ignoredExit` and ls-files with
 // `trackedExit` (1: not tracked). Each pause calls `onPause(n)`, where a test
 // plays the person.
-function host(on: any, opts: { ignoredExit?: number; trackedExit?: number; noPause?: boolean; root?: string; onPause?: (n: number) => Promise<void>; onRun?: (e: { argv: string[]; stdin?: string; cwd?: string }) => { exitCode: number; stdout: string; stderr: string } } = {}) {
+function host(on: any, opts: { ignoredExit?: number; trackedExit?: number; noPause?: boolean; root?: string; onPause?: (n: number) => Promise<void>; verdict?: (e: { tool: string; input: unknown }) => 'allow' | 'ask' | 'deny'; onRun?: (e: { argv: string[]; stdin?: string; cwd?: string }) => { exitCode: number; stdout: string; stderr: string } } = {}) {
   const files: Record<string, string> = {}
   // The engine hands paths in the host's own form (C:\repo\.env on Windows)
   const key = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
   let clock = 1_000
   let pauses = 0
+  on('tool.check', (_$: any, e: any) => ({ decision: opts.verdict?.(e) ?? 'ask', reason: 'why' }))
   on('env.get', () => ({ value: 'Linux' }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.cwd', () => ({ value: '/repo' }))
@@ -213,6 +214,18 @@ test('with a command the value goes to its standard input, never to its argument
   expect(Object.keys(h.files)).toEqual([])
 })
 
+for (const [decision, asked] of [['deny', false], ['ask', true], ['allow', true]] as const) {
+  test(`the user's rules are asked first: ${decision}`, async ($, on) => {
+    const checked: unknown[] = []
+    let runs = 0
+    host(on, { onPause: n => (n === 1 ? typeAndSave($, DUMMY) : Promise.resolve()), onRun: () => (runs++, ok()), verdict: e => (checked.push([e.tool, e.input]), decision) })
+    const r = String((await ask($, { name: 'K', command: ['gh', 'secret', 'set', 'K'] })).result)
+    expect(checked).toEqual([['Bash', { command: 'gh secret set K' }]])
+    expect(runs).toBe(asked ? 1 : 0)
+    if (!asked) expect(r).toMatch(/Nothing was asked. The permission rules refuse/)
+  })
+}
+
 test('a command that fails is told as one that failed', async ($, on) => {
   host(on, { onPause: n => (n === 1 ? typeAndSave($, DUMMY) : Promise.resolve()), onRun: () => ok('no', 3) })
   expect(String((await ask($, { name: 'K', command: ['gh', 'secret', 'set', 'K'] })).result)).toMatch(/exit code 3, so it probably did not take/)
@@ -239,6 +252,11 @@ for (const [why, command, extra] of [
   ['python code', ['python3', '-c', 'x'], {}],
   ['git', ['git', 'commit'], {}],
   ['sudo', ['/usr/bin/sudo', '-S', 'ls'], {}],
+  ['curl', ['curl', '-d', '@-', 'https://x.test'], {}],
+  ['ssh behind env', ['env', 'A=b', '/usr/bin/ssh', 'host'], {}],
+  ['sudo behind nohup', ['nohup', 'sudo', 'x'], {}],
+  ['xargs', ['xargs', 'echo'], {}],
+  ['npx with code', ['npx', '-c', 'cat'], {}],
   ['a string', 'gh secret set K', {}],
   ['an empty list', [], {}],
   ['a sign that turns the text', ['gh', 'a\u202eb'], {}],
@@ -258,7 +276,7 @@ for (const [why, command, extra] of [
 
 test('plain commands pass, and ~/ is opened since no shell does it', async () => {
   const { readDelivery, shownCommand } = await Promise.resolve(deliver)
-  for (const c of [['vercel', 'env', 'add', 'K', 'production'], ['npx', 'wrangler', 'secret', 'put', 'K'], ['docker', 'login', '-u', 'me', '--password-stdin'], ['node', 'setup.js', '-e', 'prod']]) expect(readDelivery({ command: c }, '/h').no).toBe(undefined)
+  for (const c of [['vercel', 'env', 'add', 'K', 'production'], ['npx', 'wrangler', 'secret', 'put', 'K'], ['docker', 'login', '-u', 'me', '--password-stdin'], ['node', 'setup.js', '-e', 'prod'], ['gh', 'auth', 'login', '-p', 'ssh', '--with-token'], ['env', 'A=b', 'python3', 'x.py']]) expect(readDelivery({ command: c }, '/h').no).toBe(undefined)
   expect(readDelivery({ command: ['python3', '~/a b.py'] }, '/h').argv).toEqual(['python3', '/h/a b.py'])
   expect(readDelivery({ command: ['a'], input: '{value}\\n{value}\\n' }, '').input).toBe('{value}\n{value}\n')
   expect(shownCommand(['a', "it's", 'b c'])).toBe(`a 'it'\\''s' 'b c'`)
@@ -268,6 +286,7 @@ test('a template of its own takes the value, unless that would break out of it',
   const { inputFor } = await Promise.resolve(deliver)
   expect(inputFor('K={value}\n', 'abc$&')).toBe('K=abc$&\n')
   expect(inputFor('{value}\n', 'a"b')).toBe('a"b\n')
+  expect(inputFor('{value}\n{value}\n', 'a"b')).toBe('a"b\na"b\n')
   expect(() => inputFor('add -w "{value}"\n', 'a" -x "')).toThrow()
 })
 
@@ -368,7 +387,8 @@ test('a question that would put a secret into the chat is sent to the box, other
 
 test('Claude reads the rule where a box can be drawn, and only there', async ($, on) => {
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'x', scope: 'shared' }] }))
-  const ids = async (surfaces: string[]) => (await ($ as any).prompt.compose({ model: 'm', promptModel: 'm', surfaces, tools: [], outputStyle: null, traits: [] })).sections.map((s: { id: string }) => s.id)
+  const ids = async (surfaces: string[], tools = ['Bash', 'mcp__krabbentresor__request_secret']) => (await ($ as any).prompt.compose({ model: 'm', promptModel: 'm', surfaces, tools, outputStyle: null, traits: [] })).sections.map((s: { id: string }) => s.id)
   expect(await ids(['desktop'])).toEqual(['intro', 'krabbentresor:rule'])
   expect(await ids([])).toEqual(['intro'])
+  expect(await ids(['desktop'], ['Bash'])).toEqual(['intro'])
 })

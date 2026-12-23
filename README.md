@@ -30,7 +30,7 @@ Der Tresor schützt vor Versehen, nicht vor Missbrauch. Der Platzhalter ist ein 
 
 Beim Einfügen ist der Schlüssel für einen Augenblick lesbar, bevor die Punkte erscheinen: Ein eigenes Passwortfeld gibt es für Mods nicht. Teile in diesem Moment nicht den Bildschirm.
 
-Geht der Schlüssel an einen Befehl, bekommt ihn dieses Programm im Klartext. Schau dir den Befehl im Feld deshalb kurz an. Nicht möglich sind `git`, `sudo` und Code direkt im Befehl, und auch keine Programme, die ein echtes Terminal verlangen. Einmalcodes, Kartennummern und deine eigenen Login-Passwörter gibst du weiterhin selbst auf der Website ein.
+Geht der Schlüssel an einen Befehl, bekommt ihn dieses Programm im Klartext. Schau dir den Befehl im Feld deshalb kurz an. Was deine Berechtigungsregeln für Bash verbieten, lehnt der Tresor ab. Müsste Claude sonst nachfragen, gilt dein Enter im Feld als Antwort. Der Befehl läuft ausserhalb der Sandbox. Nicht möglich sind `git`, `sudo`, Netzprogramme wie `curl` und `ssh` und Code direkt im Befehl, und auch keine Programme, die ein echtes Terminal verlangen. Einmalcodes, Kartennummern und deine eigenen Login-Passwörter gibst du weiterhin selbst auf der Website ein.
 
 ## Fork
 
