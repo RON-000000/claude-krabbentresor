@@ -25,7 +25,7 @@ export type Config = {
   minEntropy: number
   minLength: number
   contextMinEntropy: number
-  allow: ReadonlySet<string>
+  allow: { has(value: string): boolean }
   allowEmails: readonly string[]
   allowPrefix: readonly string[]
   denyPrefix: readonly string[]
@@ -62,14 +62,77 @@ function randomHex8(): string {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+// Why a value is hidden. `sure`: a vendor's shape, a password, .env, the box.
+// `word`: a standard word from .env (keepWord). `name`: a key's name stands
+// before it. `guess`: it only looks random. `session`, `cache`: a UUID or hash
+// after a bare `session`, or after the name of a cache key, a nonce and the
+// like. `seen`: hidden before, so nothing new is learned about it.
+export type Why = 'sure' | 'word' | 'name' | 'guess' | 'session' | 'cache' | 'seen'
+const RANK: Record<Why, number> = { sure: 4, word: 4, name: 3, guess: 2, session: 1, cache: 1, seen: 0 }
+
+// The strongest reason each value was hidden for, and the name before it.
+const origin = new Map<string, { why: Why; label: string }>()
+function note(value: string, why: Why, label: string): void {
+  const had = origin.get(value)
+  if (why !== 'seen' && (!had || RANK[why] > RANK[had.why])) origin.set(value, { why, label: label || had?.label || '' })
+}
+
+// Values that are no secrets after all. `ownIds`: the ids of this very session.
+// `openIds`: ids seen where only an id stands (learnOpenIds); a key's name or a
+// cookie before one still hides it. `released`: the person said so.
+const ownIds = new Set<string>()
+const openIds = new Set<string>()
+const released = new Set<string>()
+export const isReleased = (value: string): boolean => released.has(value)
+export const isOpen = (value: string): boolean => released.has(value) || ownIds.has(value) || openIds.has(value)
+
+function forget(value: string): void {
+  if (echo.delete(value)) echoIndex = null
+  local?.delete(value)
+}
+
+/** The id of this session, with or without the app's `local_`. A key from .env or the box is never let go. */
+export function openOwnId(id: unknown): void {
+  const value = String(id ?? '').replace(/^local_/, '')
+  if (!SESSION_UUID.test(value) || ownIds.has(value) || origin.get(value)?.why === 'sure') return
+  ownIds.add(value)
+  forget(value)
+}
+
+/** «Kein Geheimnis»: readable for the rest of the session. Only what was hidden on a guess or by a name. */
+export function release(tag: string): boolean {
+  const value = byTag.get(tag)
+  const had = value === undefined ? undefined : origin.get(value)
+  if (value === undefined || !had || RANK[had.why] >= RANK.sure) return false
+  released.add(value)
+  forget(value)
+  return true
+}
+
+/** Whether a placeholder stands for a value that was hidden for its looks alone. */
+export const isGuess = (tag: string): boolean => origin.get(byTag.get(tag) ?? '')?.why === 'guess'
+
+export type Hidden = { tag: string; label: string; length: number; canRelease: boolean; hint: string }
+/** What is hidden in this session, newest first. A hint (both ends) only where the value may be harmless. */
+export function hiddenValues(): Hidden[] {
+  const out: Hidden[] = []
+  for (const [value, { why, label }] of origin) {
+    if (isOpen(value)) continue
+    const canRelease = RANK[why] < RANK.sure
+    out.push({ tag: byValue.get(value)!, label, length: value.length, canRelease, hint: canRelease && value.length >= 16 ? `${value.slice(0, 3)}…${value.slice(-3)}` : '' })
+  }
+  return out.reverse()
+}
+
 // Swaps a value for its placeholder and remembers both. A value that already
 // holds a placeholder from an earlier pass (a key inside a URL password) is
 // stored with that placeholder put back, so one restore gives the real text.
-export function mint(kind: Kind, raw: string): string {
+export function mint(kind: Kind, raw: string, why: Why = 'sure', label = ''): string {
   const value = kind === 'LITERAL' ? raw : restore(unpark(raw))
+  if (kind === 'SECRET') note(value, why, label)
   const seen = byValue.get(value)
   if (seen) {
-    if (kind === 'SECRET') remember(value)
+    if (kind === 'SECRET') remember(value, why)
     minted?.add(seen)
     return seen
   }
@@ -78,7 +141,7 @@ export function mint(kind: Kind, raw: string): string {
   while (byTag.has(tag))
   byValue.set(value, tag)
   byTag.set(tag, value)
-  if (kind === 'SECRET') remember(value)
+  if (kind === 'SECRET') remember(value, why)
   minted?.add(tag)
   return tag
 }
@@ -86,9 +149,12 @@ export function mint(kind: Kind, raw: string): string {
 // A secret is hidden again wherever it turns up later: across the session
 // when it is distinctive enough (echoable), and within the text being
 // scanned right now when it is shorter but still not a plain word.
-function remember(value: string): void {
+// Not so a cache key or this session's own id: they stand in paths.
+function remember(value: string, why: Why): void {
+  if (why === 'cache' || why === 'word' || ownIds.has(value)) return
+  if (why === 'sure' || why === 'name') openIds.delete(value)
   const echoes = echoable(value)
-  if (echoes && !echo.has(value)) {
+  if (echoes && why !== 'seen' && !echo.has(value)) {
     echo.add(value)
     echoIndex = null
   }
@@ -106,12 +172,33 @@ export function restore(text: string): string {
 // of the session, even one too short or too plain for the echo rule (a word
 // password from .env). Values under PREFIX characters can't be indexed.
 export function keepSecret(value: string): string {
+  released.delete(value)
+  ownIds.delete(value)
   const tag = mint('SECRET', value)
   if (value.length >= PREFIX && !echo.has(value)) {
     echo.add(value)
     echoIndex = null
   }
   return tag
+}
+
+// What a development setup ships with. As a password in .env such a word is no
+// secret, and hiding it everywhere would hide `node_modules/postgres` too. Exact
+// words only: any other plain word may be somebody's password.
+const STANDARD_WORDS = new Set(['postgres', 'postgresql', 'password', 'changeme', 'changeit', 'localhost', 'development', 'minioadmin', 'rabbitmq', 'mariadb', 'mongodb', 'supabase', 'username', 'database', 'example', 'placeholder'])
+export const isStandardWord = (value: string): boolean => STANDARD_WORDS.has(value)
+const wordRules = new Map<string, RegExp>()
+
+/** Hides a standard word where it stands after its name (`DB_PASSWORD=postgres`), and nowhere else. */
+export function keepWord(name: string, value: string): string {
+  wordRules.set(`${name}=${value}`, new RegExp(String.raw`((?<![A-Za-z0-9_])${name}\\?["']?[ \t]*[:=][ \t]*\\?["']?)(${value})(?![\w-])`, 'g'))
+  return mint('SECRET', value, 'word', name)
+}
+
+function scrubWords(text: string): string {
+  let out = text
+  for (const re of wordRules.values()) out = out.replace(re, (_m, head: string, v: string) => head + mint('SECRET', v, 'word'))
+  return out
 }
 
 // Runs `fn` and hands back every placeholder it minted or reused, so a hook
@@ -214,7 +301,7 @@ function rehideKnown(text: string): string {
 function rehideLocal(text: string, values: Set<string>): string {
   if (values.size > 64) return rehideWith(text, buildEchoIndex(values))
   let out = text
-  for (const v of [...values].sort((a, b) => b.length - a.length)) if (out.includes(v)) out = out.split(v).join(mint('SECRET', v))
+  for (const v of [...values].sort((a, b) => b.length - a.length)) if (out.includes(v)) out = out.split(v).join(mint('SECRET', v, 'seen'))
   return out
 }
 
@@ -237,7 +324,7 @@ function rehideWith(text: string, ix: EchoIndex): string {
         }
       }
       if (found) {
-        parts.push(text.slice(last, i), mint('SECRET', found))
+        parts.push(text.slice(last, i), mint('SECRET', found, whyAgain(found, text.slice(Math.max(0, i - 64), i))))
         i += found.length
         last = i
         if (i + PREFIX <= text.length) h = prefixHash(text, i)
@@ -825,6 +912,9 @@ const APP_SESSION = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const PUBLIC_SHAPE =
   /^(?:UC[A-Za-z0-9_-]{22}|PL[A-Za-z0-9_-]{16,32}|(?:tx|mm|acc|pot|merch|user)_0000[A-Za-z0-9]{18}|dpl_[A-Za-z0-9]{24,32}|org-[A-Za-z0-9]{24}|team_[A-Za-z0-9]{24}|prj_[A-Za-z0-9]{28}|(?:session|env|srvtoolu)_01[A-Za-z0-9]{22})$/
 
+// Ids of agents, skills and cloud sessions. After a key's name they are judged.
+const CLAUDE_ID = /^(?:agent|skill|cse)_01[A-Za-z0-9]{22}$/
+
 // Prefixes that name a PUBLIC object id, not a key. Stripe hands these out in
 // dashboards, invoices and source code; hiding them makes a session useless
 // and protects nothing. `pk_live_` is Stripe's publishable key, also public.
@@ -964,14 +1054,67 @@ const COOKIE_CONTEXT = /(?:(?:set-)?cookie["']?[ \t]*:|(?:^|\s)(?:-b|--cookie)[ 
 function sessionIdName(before: string): boolean {
   return SESSION_ID_NAME.test(before) || (SID_NAME.test(before) && !COOKIE_CONTEXT.test(before))
 }
+// A bare `session` (`session:`, `source_session=`), but no `auth_session`.
+const KEYISH = /secret|token|pass|pwd|auth|cred|priv|cookie|api/i
+const BARE_SESSION = new RegExp(String.raw`([\w-]*)session${SEP_SRC}$`, 'i')
+function bareSession(before: string): boolean {
+  const m = BARE_SESSION.exec(before)
+  return m !== null && !KEYISH.test(m[1]!) && !/cookie/i.test(before) && !COOKIE_CONTEXT.test(before)
+}
+// Names whose UUID or hash finds something again and opens nothing.
+const CACHE_NAME = new RegExp(String.raw`([\w-]*)(?:nonce|cache[ _-]?key|idempotency[ _-]?key)${SEP_SRC}$`, 'i')
+function whyHidden(token: string, before: string): Why {
+  const isSure = PREFIXED_KEY.test(token)
+  if (!NAMED.test(before)) return isSure ? 'sure' : 'guess'
+  if (SESSION_UUID.test(token) && bareSession(before)) return 'session'
+  const cache = SESSION_UUID.test(token) || HEX_ONLY.test(token) ? CACHE_NAME.exec(before) : null
+  if (cache && !KEYISH.test(cache[1]!)) return 'cache'
+  return isSure ? 'sure' : 'name'
+}
+// A known value turns up again. A key's name or an address before it this time
+// counts: from then on it is no mere guess and no session id any more.
+function whyAgain(value: string, before: string): Why {
+  if (/:\/\/[^\s/@]*:$/.test(before)) return 'sure'
+  return NAMED.test(before) ? whyHidden(value, before) : 'seen'
+}
+// The name right before a value, for the list in /secrets.
+const labelOf = (before: string): string => /(?<![A-Za-z0-9])([A-Za-z][A-Za-z_.-]{0,29}[0-9]{0,2})(?:\\?["'`]|\s){0,4}[:=]{1,2}(?:\\?["'`]|\s|\[){0,4}$/.exec(before)?.[1] ?? ''
+
+// Where only an id stands: the folders Claude Code keeps per session, and the
+// app's links to one.
+const SESSION_PLACE = new RegExp(String.raw`(?:\.claude[\\/]{1,4}projects[\\/]{1,4}[^\\/\s"']{1,300}[\\/]{1,4}|claude:\/\/[^\s"'<>]{0,200}?[?&]session=(?:local_)?)(${UUID})(?![0-9A-Za-z-])`, 'gi')
+const SESSION_FOLDER = new RegExp(String.raw`[\\/](${UUID})[\\/]{1,4}(?:tool-results|tasks|subagents|scratchpad)(?![\w-])`, 'gi')
+const IN_URL = /[a-z]:\\?\/\\?\/[^\s"'<>]*$/i
+// The id in a link to a Google file. The host has to follow the scheme.
+const GOOGLE_FILE = new RegExp(
+  String.raw`https?://(?:docs\.google\.com/(?:document|spreadsheets|presentation|forms|drawings|file)/(?:u/\d{1,2}/)?d/(?:e/)?|drive\.google\.com/(?:file/(?:u/\d{1,2}/)?d/|drive/(?:u/\d{1,2}/)?folders/|(?:open|uc)\?(?:export=\w{1,20}&)?id=))([A-Za-z0-9_-]{20,100})(?![A-Za-z0-9_-])`.replaceAll('/', String.raw`\\?/`),
+  'g',
+)
+
+/** Learns the ids a text shows at such a place. A value hidden as a key, or a file's id hidden before, stays hidden. */
+export function learnOpenIds(text: string): void {
+  const session = (id: string): void => {
+    const had = origin.get(id)
+    if (openIds.has(id) || (had && RANK[had.why] > RANK.session)) return
+    openIds.add(id)
+    forget(id)
+  }
+  if (text.includes('.claude') || text.includes('claude://')) for (const m of text.matchAll(SESSION_PLACE)) session(m[1]!)
+  if (/tool-results|tasks|subagents|scratchpad/.test(text)) {
+    for (const m of text.matchAll(SESSION_FOLDER)) if (!IN_URL.test(text.slice(Math.max(0, m.index! - 300), m.index!))) session(m[1]!)
+  }
+  if (text.includes('.google.com')) for (const m of text.matchAll(GOOGLE_FILE)) if (!byValue.has(m[1]!)) openIds.add(m[1]!)
+}
+
 // The same pair inside one quoted string (`"SID=<uuid>"`), which the quoted
 // generated-password rule would otherwise take whole.
 const QUOTED_SESSION_ID = new RegExp(String.raw`^[\w-]*?(?:sess(?:ion)?[_-]?id${SEP_SRC}|${SID_NAME_SRC})${UUID}$`, 'i')
 
 function looksSecret(token: string, before: string, cfg: Config): boolean {
   if (token.startsWith('REDACTED-')) return false
-  if (cfg.allow.has(token) || DIGITS_ONLY.test(token)) return false
+  if (cfg.allow.has(token) || DIGITS_ONLY.test(token) || ownIds.has(token)) return false
   const named = NAMED.test(before)
+  if ((openIds.has(token) || CLAUDE_ID.test(token)) && (!named || bareSession(before))) return false
   if (isPublicId(token, named, cfg)) return false
   // `invoice+statements+acct_<id>`: a mail sender address made of words and
   // a public id. Each `+` part has to be one, so base64 is still judged.
@@ -1111,7 +1254,7 @@ function scrubUrls(text: string, cfg: Config): string {
     })
   }
   if (out.includes('=')) {
-    out = out.replace(URL_PARAM, (m, head: string, value: string) => (urlParamSecret(value, cfg) ? head + mint('SECRET', value) : m))
+    out = out.replace(URL_PARAM, (m, head: string, value: string) => (urlParamSecret(value, cfg) ? head + mint('SECRET', value, whyHidden(value, head) === 'cache' ? 'cache' : 'sure') : m))
   }
   return out
 }
@@ -1557,14 +1700,15 @@ function scrubTokens(text: string, cfg: Config): string {
     if (span === 'soft' || (boundaries.size > 0 && isBoundary(token))) {
       if (!NAMED.test(beforeAt(whole, offset))) return token
     }
-    return looksSecret(token, beforeAt(whole, offset), cfg) ? mint('SECRET', token) : token
+    const before = beforeAt(whole, offset)
+    return looksSecret(token, before, cfg) ? mint('SECRET', token, whyHidden(token, before), labelOf(before)) : token
   }
   return text.replace(SCAN, (m: string, slashed: string | undefined, offset: number, whole: string) => {
     if (slashed === undefined) return judge(m, offset, whole)
     if (m.includes('/')) {
       const span = spans.at(offset)
       const named = NAMED.test(beforeAt(whole, offset))
-      if (span !== 'hard' && (span !== 'soft' || named) && slashedSecret(m, named, cfg)) return mint('SECRET', m)
+      if (span !== 'hard' && (span !== 'soft' || named) && slashedSecret(m, named, cfg)) return mint('SECRET', m, named ? 'name' : 'guess', labelOf(beforeAt(whole, offset)))
     }
     return m.replace(CANDIDATE, (t: string, o: number) => judge(t, offset + o, whole))
   })
@@ -1574,12 +1718,14 @@ export function scrubSecrets(text: string, cfg: Config): string {
   if (text.length < 8) return text
   // A whole value that is base64 (or base64url) of text holding a secret.
   if (text.length >= 256 && BASE64_VALUE.test(text) && !cfg.allow.has(text) && base64HoldsSecret(text)) return mint('SECRET', text)
+  learnOpenIds(text)
   const outer = parked
   const outerLocal = local
   parked = startParking(text)
   local = new Set()
   try {
     let out = rehideKnown(parkAllowedUrls(text, cfg))
+    out = scrubWords(out)
     out = parkOpaque(out)
     out = scrubKeyBlocks(out, cfg)
     if (out.includes('eyJ')) out = out.replace(DOTTED, (m) => scrubJwtChain(m, cfg))
@@ -1720,6 +1866,7 @@ function strings(v: unknown): string[] {
 export function makeConfig(options: Record<string, unknown>): Config {
   const tools = options.restoreTools === undefined ? DEFAULT_RESTORE_TOOLS : options.restoreTools
   const urlHosts = allowUrlHosts(strings(options.allowUrlHosts))
+  const allowed = new Set(strings(options.allow))
   return {
     secrets: bool(options.secrets, true),
     pii: bool(options.pii, false),
@@ -1731,7 +1878,7 @@ export function makeConfig(options: Record<string, unknown>): Config {
     minEntropy: num(options.minEntropy, 3.6),
     minLength: Math.max(8, num(options.minLength, 24)),
     contextMinEntropy: num(options.contextMinEntropy, 3.0),
-    allow: new Set(strings(options.allow)),
+    allow: { has: (value) => allowed.has(value) || released.has(value) },
     allowEmails: strings(options.allowEmails),
     allowPrefix: strings(options.allowPrefixes),
     denyPrefix: strings(options.denyPrefixes),

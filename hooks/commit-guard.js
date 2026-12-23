@@ -459,7 +459,9 @@ function assignments(cmds) {
 // of the directory a `cd` or `pushd` before it moved to, and the session's own
 // directory ('') for a plain `git`. A directory that can't be worked out comes
 // back as { unresolved: the text as written, kind: '-C' or 'cd' }.
-async function gitDirs($, cmd) {
+// `cdsWork`: the same if every cd that surely runs also works. What is missing
+// then is a place git runs in only after a cd has failed.
+async function gitDirs($, cmd, cdsWork = false) {
   const dirs = new Map()
   const cmds = shellCommands(cmd)
   const vars = assignments(cmds)
@@ -528,7 +530,10 @@ async function gitDirs($, cmd) {
       // could skip it, surely moves what follows in the chain. Any other cd
       // may or may not have run: check both directories.
       // VAR=x before the cd sets VAR for it alone, and can't keep it from running
-      if (words.top && words.slice(0, lead).every(isAssignment) && words.op === '&&' && words.prev !== '||') {
+      const isPlain = words.top && words.slice(0, lead).every(isAssignment)
+      if (cdsWork && isPlain && words.sure) {
+        cur = there
+      } else if (isPlain && words.op === '&&' && words.prev !== '||') {
         failed = uniq([...failed, ...cur])
         cur = there
       } else cur = capped(uniq([...cur, ...there]), words[lead + 1]?.raw)
@@ -746,10 +751,87 @@ function addsEnvFile(cmd) {
   return false
 }
 
+// What a command may hold beside its commit for a folder without a repository
+// to surely stay one: programs that write no repository and run no code. git
+// only with subcommands that make none. Everything else (unzip, cp, npm, a
+// script, a GIT_ variable, any mention of a .git) may bring one in.
+const TEXT_ONLY = /^(grep|egrep|fgrep|rg|sed|jq|echo|printf|cat|export|for)$/
+// Nor one that changes the index or the .gitignore after both were read.
+const GIT_INERT = /^(add|stage|commit|status|diff|log|show|branch|push|fetch|tag|rev-parse|ls-files)$/
+const NEW_BRANCH = /^git (?:checkout -b|switch -c) [\w./-]+$/
+const FINDS_REPO = /(^|[^\w.-])\.git(?![\w.-])|\bGIT_(?!(?:AUTHOR|COMMITTER)_)[A-Z]|--(?:git-dir|work-tree|separate-git-dir|exec-path|config-env|template)\b|\bgit\b[^\n;&|]*\b(?:init|clone|worktree|submodule)\b/
+// A .env or .gitignore named anywhere, also as .e"nv" or .en\v: the command may
+// write one that was not there when the folder was read. So may a file it writes
+// whose name opens with a dot, a variable or a brace, or stands in $'...'.
+const namesEnv = cmd => {
+  const plain = cmd.replace(/["'\\]/g, '')
+  return /\$'/.test(cmd) || /\.(?:env|gitignore)(?![A-Za-z0-9])/.test(plain) ||
+    [...plain.matchAll(/(?:>[|&]?|\btee(?:[ \t]+-a)?)[ \t]*([^\s;&|<>()]+)/g)].some(m => /^[^\w]/.test(m[1].replace(/^.*\/(?=.)/, '')))
+}
+// Whether a git call sets nothing but names (-c core.worktree or
+// core.excludesFile would show it other files) and forces no ignored file in.
+const PLAIN_CONFIG = /^(?:user\.(?:name|email|signingkey)|commit\.gpgsign|core\.(?:autocrlf|pager|quotepath)|advice\.\w+)=/i
+const isPlainGit = words => {
+  const adds = /^(add|stage)$/.test(gitSub(words) ?? '')
+  return words.every((w, i) => {
+    const t = literal(w)
+    if (t === '-c') return PLAIN_CONFIG.test(words[i + 1]?.parts[0]?.lit ?? '')
+    if (/^-c./.test(t ?? '')) return false
+    return !adds || (t !== null && !/^(?:--f|-[A-Za-z]*f)/.test(t))
+  })
+}
+function gitSub(words) {
+  let k = words.findIndex(w => /(^|[\\/])git(\.exe)?$/i.test(literal(w) ?? '')) + 1
+  for (; k < words.length; k++) {
+    const t = literal(words[k])
+    if (t === '-C' || t === '-c') k++
+    else if (!t?.startsWith('-')) return t
+  }
+  return null
+}
+function makesNoRepo(cmd) {
+  return !FINDS_REPO.test(cmd) && !namesEnv(cmd) && !/\b(?:HOME|PATH|XDG_CONFIG_HOME)=/.test(cmd) && shellCommands(cmd).every(c => {
+    const name = commandName(c)
+    if (name === null) return c.every(isAssignment)
+    if (name === 'git') return isPlainGit(c) && (GIT_INERT.test(gitSub(c) ?? '') || NEW_BRANCH.test(c.map(literal).join(' ')))
+    return TEXT_ONLY.test(name) || INERT.test(name)
+  })
+}
+
+// Whether a command makes a new folder, enters it, makes a repository right there
+// and only then commits, with nothing beside it but files whose names it spells
+// out, none of them a .env. A folder that is not there before such a command can
+// hold nothing else as it commits. The order counts: before the git init, or
+// after another cd, git would commit in a repository around the folder.
+const PLAIN_INIT = /^(-q|--quiet|-b [\w./-]+|--initial-branch=[\w./-]+)( |$)/
+function startsProject(cmd) {
+  if (/\bGIT_[A-Z]|--(?:git-dir|work-tree|separate-git-dir|exec-path|config-env|template)\b/.test(cmd)) return false
+  if (namesEnv(cmd)) return false
+  let made = []
+  let step = 'mkdir'
+  for (const c of shellCommands(cmd)) {
+    const texts = c.map(literal)
+    if (c.inner || texts.some((t, i) => t === null || isEnvFile(t) || (/[*?[{]/.test(c[i].raw) && !/["']/.test(c[i].raw)))) return false
+    const name = commandName(c)
+    if (name === 'echo' || name === 'printf' || name === 'cat') continue
+    if (texts[0] !== name || (step !== 'commit' && c.op !== '&&')) return false
+    if (name === 'mkdir' && step === 'mkdir') made = [...made, ...texts.slice(1)]
+    else if (name === 'cd' && step === 'mkdir' && c.length === 2 && made.includes(texts[1])) step = 'init'
+    else if (name === 'git' && step === 'init' && texts[1] === 'init') {
+      let rest = texts.slice(2).join(' ')
+      while (PLAIN_INIT.test(rest)) rest = rest.replace(PLAIN_INIT, '')
+      if (rest) return false
+      step = 'commit'
+    } else if (name !== 'git' || step !== 'commit' || !isPlainGit(c) || texts.includes('-C') || !/^(add|commit)$/.test(gitSub(c) ?? '')) return false
+  }
+  return step === 'commit'
+}
+const isMissing = r => r.exitCode === 128 && /^fatal: cannot change to .*: No such file or directory/m.test(String(r.stderr || ''))
+
 // Why a Bash command must be blocked: it stages or commits a .env file
 export async function commitBlockReason($, cmd) {
   if (addsEnvFile(cmd)) {
-    return 'staging a .env file is blocked.'
+    return 'Eine .env gehört nicht in Git. staging a .env file is blocked.'
   }
   if (!gitRuns(cmd, 'commit')) return ''
   // The index is read before the command runs. If the same command stages
@@ -761,12 +843,16 @@ export async function commitBlockReason($, cmd) {
   const runsCommit = gitRuns(withoutData(cmd), 'commit')
   // In these two cases nothing was checked: say so, so a parsing problem
   // doesn't read like a found secret, or like a clean check
-  const unsure = 'This is not a detected .env: the guard could not check this commit, so it blocks it. Name the directory plainly (git -C /path/to/repo) or commit in a separate call.'
+  const next = 'Commit nicht prüfbar, darum angehalten. Nächster Schritt: Commit in einem eigenen Aufruf mit git -C <Ordner>.'
+  const unsure = 'This is not a detected .env: the guard could not check this commit.'
+  const surely = new Set((await gitDirs($, cmd, true)).map(key))
+  let isRepoSeen = false
+  let skipped = ''
   dirs: for (const dir of await gitDirs($, cmd)) {
     if (typeof dir !== 'string') {
       return dir.kind === 'cd'
-        ? `couldn't resolve the directory \`${dir.unresolved}\` moves to before git runs (cd -, popd, a variable this command does not set itself, a substitution, or too many possible values). ${unsure}`
-        : `couldn't resolve the git -C directory \`${dir.unresolved}\` (a variable this command does not set itself, a substitution, or too many possible values). ${unsure}`
+        ? `${next} couldn't resolve the directory \`${dir.unresolved}\` moves to before git runs (cd -, popd, a variable this command does not set itself, a substitution, or too many possible values). ${unsure}`
+        : `${next} couldn't resolve the git -C directory \`${dir.unresolved}\` (a variable this command does not set itself, a substitution, or too many possible values). ${unsure}`
     }
     const git = (args, init) => $.process.run(['git', ...(dir ? ['-C', dir] : []), ...args], init)
     // From a subfolder (cd sub, git -C repo/sub) both must still see the whole
@@ -789,19 +875,32 @@ export async function commitBlockReason($, cmd) {
         // it (git init, a clone, an unzip ...). Asked on its own: outside a
         // repository git diff --cached becomes diff --no-index and fails on
         // its options instead (exit 129).
-        if (!runsCommit && isNotARepo(await git(['rev-parse', '--git-dir'], { env: ENGLISH }))) continue dirs
+        const probe = await git(['rev-parse', '--git-dir'], { env: ENGLISH })
+        if (!runsCommit && isNotARepo(probe)) continue dirs
+        // A folder this command makes itself, and fills with nothing but plain files
+        if (isMissing(probe) && surely.has(key(dir)) && startsProject(cmd)) continue dirs
         const said = String(r.stderr || '').trim().split('\n')[0]
-        return `couldn't read git state in ${await where($, dir)}${said ? ` (git: ${said})` : ''}. ${unsure}`
+        const why = `${next} couldn't read git state in ${await where($, dir)}${said ? ` (git: ${said})` : ''}. ${unsure}`
+        // Only where a failed cd would leave git: no repository, and nothing in
+        // the command that could make one (or make the missing folder, maybe
+        // inside a repository). It is let go once the folder the cd names has
+        // been checked.
+        if (!surely.has(key(dir)) && (isNotARepo(probe) || (isMissing(probe) && !/\b(?:mkdir|mv)\b/.test(cmd))) && makesNoRepo(cmd)) {
+          skipped ||= why
+          continue dirs
+        }
+        return why
       }
       const env = r.stdout.split('\0').find(isEnvFile)
       if (env) {
         return stages
-          ? `this command could stage and commit ${env}. Add it to .gitignore, or stage named files in a separate step.`
-          : 'this commit would include a .env file. Unstage it with git rm --cached.'
+          ? `Commit angehalten: Er könnte ${env} mitnehmen. this command could stage and commit ${env}. Add it to .gitignore, or stage named files in a separate step.`
+          : 'Commit angehalten: Er enthielte eine .env. this commit would include a .env file. Unstage it with git rm --cached.'
       }
     }
+    isRepoSeen = true
   }
-  return ''
+  return isRepoSeen ? '' : skipped
 }
 
 // git's own messages, untranslated, so "not a repository" can be told apart.

@@ -823,7 +823,6 @@ for (const [name, stderr] of [
 // does first: it may make, fetch or point git at a repository on the way.
 const FINDS: [string, string][] = [
   ['git init first', 'git init && git add -A && git commit -m init'],
-  ['git init in a new folder', 'mkdir app && cd app && git init && git add -A && git commit -m init'],
   ['git clone into the folder', 'git clone https://github.com/o/r . && git add -A && git commit -m x'],
   ['gh repo clone', 'gh repo clone o/r . && git commit -am x'],
   ['a .git copied in', 'cp -r ../r/.git . && git commit -am x'],
@@ -890,9 +889,121 @@ test('a session outside a repository and a clean cd target let a named commit th
   expect((await call($, { tool: 'Bash', command: `cd ${DIR}; grep -n 'git commit' notes` })).deny).toBeUndefined()
 })
 
-test('a real commit that may run in a session folder outside a repository still blocks', async ($, on) => {
-  gitStub(on, { outside: true, cwd: '/scratch', repos: [DIR] })
-  expect((await call($, { tool: 'Bash', command: `cd ${DIR}; git commit -m msg` })).deny).toContain("couldn't read git state in /scratch")
+// 67: the session folder is no repository, and git runs there only if the cd fails
+for (const command of [
+  `cd ${DIR}; git commit -m msg`,
+  `cd /path; cd to/repo; git commit -m msg`,
+  `cd ${DIR}; for i in 1 2; do echo $i > f$i; done; git commit -m msg`,
+  `P=${DIR}; cd $P; git commit -m msg`,
+  `cd ${DIR}; echo a > a; git add -A; git -c user.name=x -c user.email=x@x commit -qm a`,
+  `cd ${DIR} && git add -A; git commit -m msg`,
+]) {
+  test(`a commit after a cd goes through in a session outside a repository: ${command}`, async ($, on) => {
+    const argvs: string[][] = []
+    gitStub(on, { argvs, outside: true, cwd: '/scratch', repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command })).deny).toBeUndefined()
+    expect(dirsAsked(argvs)).toContain(DIR)
+  })
+  test(`the same commit is blocked with a .env staged there: ${command}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [DIR], dirty: DIR })
+    expect((await call($, { tool: 'Bash', command })).deny).toContain('.env')
+  })
+}
+for (const command of [
+  `cd ${DIR}; unzip x.zip; git commit -am x`,
+  `cd ${DIR}; cp -R ../r/. .; git commit -am x`,
+  `cd ${DIR}; tar xf r.tar; git commit -am x`,
+  `cd ${DIR}; rsync -a ../r/ ./; git commit -am x`,
+  `cd ${DIR}; git init; git add -A; git commit -m x`,
+  `cd ${DIR}; git clone /r .; git commit -am x`,
+  `cd ${DIR}; echo "gitdir: /r/.git" > .git; git commit -am x`,
+  `cd ${DIR}; export GIT_DIR=/r/.git; git commit -am x`,
+  `cd ${DIR}; ./build.sh; git commit -am x`,
+  `cd ${DIR}; $(cat run); git commit -am x`,
+  `cd ${DIR}; python3 make.py; git commit -am x`,
+  `cd ${DIR}; mkdir /other/new; cd /other/new; cd ${DIR}; git commit -m x`,
+  // No failed cd: the shell may really be in the session folder
+  `false && cd ${DIR}; git commit -m x`,
+  `(cd ${DIR}); git commit -m x`,
+  `git commit -m x; cd ${DIR}; git commit -m y`,
+  `cd ${DIR} | cat; git commit -m x`,
+  // The folder the cd names is no repository either
+  'cd /new; git commit -m x',
+]) {
+  test(`a commit that may run in a session folder outside a repository still blocks: ${command}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [DIR] })
+    const r = await call($, { tool: 'Bash', command })
+    expect(r.deny).toContain("couldn't read git state in")
+    expect(r.deny).toContain('Commit in einem eigenen Aufruf mit git -C <Ordner>')
+  })
+}
+
+// 67: a new project. The folder is not there yet, so all it can hold is what the command writes
+for (const command of [
+  'mkdir app && cd app && git init && git add -A && git commit -m init',
+  "mkdir -p /new/app && cd /new/app && git init -q -b main && echo a > a.txt && git add -A && git -c user.name=x commit -qm 'first one'",
+  "mkdir app && cd app && git init && cat > README.md <<'EOF'\n# App\nEOF\ngit add -A && git commit -m init",
+]) {
+  test(`a new project may commit: ${JSON.stringify(command)}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [] })
+    const r = await call($, { tool: 'Bash', command })
+    if (command.includes('EOF')) expect(r.deny).toContain("couldn't read git state") // the line break lets git run after a failed cd
+    else expect(r.deny).toBeUndefined()
+  })
+}
+for (const command of [
+  'mkdir app && cd app && git init && echo A=b > .env && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && printf x > ".e"nv.local && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && echo A=b > $F && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && echo A=b > .en{v,x} && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && cp ../.env.local x && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && cp -R ../r/. . && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && unzip ../r.zip && git add -A && git commit -m init',
+  'mkdir app && cd app && git init && npm create vite . && git add -A && git commit -m init',
+  'mkdir app; cd app; git init; git add -A; git commit -m init',
+  'mkdir app && cd app && git init --separate-git-dir=/g && git add -A && git commit -m init',
+  'mkdir app && cd app && git add -A && git commit -m init',
+  // The commit runs in the repository around the new folder, whose index was not read
+  'mkdir app && cd app && git commit -m x && git init',
+  'mkdir app && cd app && git init && cd .. && git commit -m x',
+  'mkdir app && cd app && git init sub && git commit -m x',
+  'mkdir app && cd app && git init && git -C .. commit -m x',
+  'mkdir app && cd app && git init || git commit -m x',
+  'cd app && git init && git add -A && git commit -m x',
+]) {
+  test(`a new project with anything else in it still blocks: ${command}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [] })
+    expect(Boolean((await call($, { tool: 'Bash', command })).deny)).toBe(true)
+  })
+}
+// 67: what could put a .env into the commit after the folder was read
+for (const what of [
+  'echo A=b > .env; git add -A', 'echo A=b > .en\\v; git add -A', "echo A=b > $'\\x2eenv'; git add -A", 'F=.env; echo A=b > $F; git add -A',
+  'for i in v x; do echo A=b > .en$i; done; git add -A', 'echo A=b | tee .e{nv,x}; git add -A', 'echo b > .gitignore; git add -A', 'git checkout old; git add -A',
+  'git stash pop; git add -A', 'git add -Af', 'git add --force .', 'git -c core.excludesFile=/dev/null add -A', 'git -c core.worktree=../../r add -A',
+]) {
+  test(`after a cd that may fail, this still blocks outside a repository: ${what}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [DIR] })
+    expect(Boolean((await call($, { tool: 'Bash', command: `cd ${DIR}; ${what}; git commit -m x` })).deny)).toBe(true)
+  })
+  test(`the same blocks in a new project: ${what}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [] })
+    expect(Boolean((await call($, { tool: 'Bash', command: `mkdir app && cd app && git init && ${what.replace(/; (?!do|done)/g, ' && ')} && git commit -m x` })).deny)).toBe(true)
+  })
+}
+for (const command of [
+  `cd ${DIR}; git checkout -b neu; git add -A; git -c user.name=x commit -m "a (b)"`,
+  `cd ${DIR}; echo a > docs/a.txt 2>/dev/null; git add -A; git commit -m x`,
+  "mkdir app && cd app && git init && printf 'a\\nb\\n' > a.txt && git add -A && git -c user.name=x -c 'user.email=a@b.example' commit -m x",
+]) {
+  test(`a harmless neighbour of these goes through: ${command}`, async ($, on) => {
+    gitStub(on, { outside: true, cwd: '/scratch', repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command })).deny).toBeUndefined()
+  })
+}
+test('git init in a folder that is already there still blocks: it may hold a .env', async ($, on) => {
+  gitStub(on, { outside: true, cwd: '/scratch', sessionError: 'fatal: not a git repository (or any of the parent directories): .git' })
+  expect((await call($, { tool: 'Bash', command: 'git init && git add -A && git commit -m init' })).deny).toContain("couldn't read git state")
 })
 
 test('a cd directory that is not there still blocks: the command may make it', async ($, on) => {

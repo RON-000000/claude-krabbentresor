@@ -14,9 +14,11 @@
 // not in the project), one ledger per project folder, with the hosts each named
 // key has gone to, so a host seen in an earlier session is not new.
 
-import { restore } from './detect.ts'
+import { hiddenValues, openOwnId, release, restore } from './detect.ts'
 
 const PANE = 'krabbentresor-ledger'
+const HIDDEN_PANE = 'krabbentresor-hidden'
+const MAX_ROWS = 40 // drawn per part of the list of hidden values
 const MAX_ENTRIES = 200 // kept per project in $.store
 const MAX_HOSTS = 50 // per key
 
@@ -191,10 +193,10 @@ export function recordUse(e, tags, isRefused) {
     const entry = { at: Date.now(), session: state.session, key, via, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused, ...(isSure ? {} : { maybe: true }) }
     state.entries.push(entry)
     state.unsaved.push(entry)
-    if (newHosts.length) flagged.push(`${key}${isSure ? '' : ' (maybe)'} → ${newHosts.join(', ')}`)
+    if (newHosts.length) flagged.push(`${key}${isSure ? '' : ' (vielleicht)'} → ${newHosts.join(', ')}`)
   }
   if (state.entries.length > MAX_ENTRIES) state.entries.splice(0, state.entries.length - MAX_ENTRIES)
-  return flagged.length ? `krabbentresor: ⚠ sent to a new host: ${flagged.join('; ')} (/secrets ledger)` : undefined
+  return flagged.length ? `krabbentresor: ⚠ an neuen Host geschickt: ${flagged.join('; ')} (/secrets ledger)` : undefined
 }
 
 const storeKey = root => `ledger:${root}`
@@ -276,17 +278,55 @@ async function switchSession($, loaded) {
   } catch {}
 }
 
+// /secrets: what is hidden in this session. A value that was hidden for its looks
+// or for the name before it may be harmless, so it gets a button; a known key
+// never does. The release lives in memory only.
+export function registerHiddenPane(on) {
+  on('ui.render', { component: 'Pane', requestId: HIDDEN_PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const all = hiddenValues()
+    const maybe = all.filter(v => v.canRelease)
+    const sure = all.filter(v => !v.canRelease)
+    const row = v => (
+      <Box key={v.tag} flexDirection="row" flexWrap="wrap" columnGap={1} marginTop={1}>
+        <Text bold>{names.get(v.tag) || v.label || 'ohne Namen'}</Text>
+        <Text dimColor>{`${v.length} Zeichen${v.hint ? ` · ${v.hint}` : ''} · ${v.tag}`}</Text>
+        {v.canRelease && <Button key={`frei-${v.tag}`} onPress={() => {
+          if (release(v.tag)) $.ui.toast('Der Wert bleibt in dieser Sitzung lesbar')
+          $.ui.invalidate('ui.render')
+        }}>Kein Geheimnis</Button>}
+      </Box>
+    )
+    return (
+      <Box flexDirection="column" paddingX={1} overflowY="scroll">
+        <Text bold>{all.length === 0 ? 'In dieser Sitzung ist nichts verdeckt.' : all.length === 1 ? '1 Wert verdeckt' : `${all.length} Werte verdeckt`}</Text>
+        {maybe.length > 0 && <Text dimColor wrap="wrap">«Kein Geheimnis» lässt Claude den Wert bis zum Ende dieser Sitzung lesen.</Text>}
+        {maybe.slice(0, MAX_ROWS).map(row)}
+        {maybe.length > MAX_ROWS && <Text dimColor>{`und ${maybe.length - MAX_ROWS} ältere`}</Text>}
+        {sure.length > 0 && <Box marginTop={1}><Text bold>Bekannte Schlüssel, immer verdeckt</Text></Box>}
+        {sure.slice(0, MAX_ROWS).map(row)}
+        {sure.length > MAX_ROWS && <Text dimColor>{`und ${sure.length - MAX_ROWS} ältere`}</Text>}
+      </Box>
+    )
+  })
+}
+
 export function registerLedgerPane(on) {
   on('command.run', { command: 'secrets' }, async ($, e) => {
     const arg = String(e.args || '').trim()
-    if (arg && arg !== 'ledger') return { text: 'Usage: /secrets ledger' }
-    await $.ui.open({ id: PANE, title: 'Secret ledger' })
-    return { text: 'Secret ledger opened.' }
+    if (!arg) {
+      await $.ui.open({ id: HIDDEN_PANE, title: 'Verdeckte Werte' })
+      return { text: 'Liste der verdeckten Werte geöffnet.' }
+    }
+    if (arg !== 'ledger') return { text: '/secrets zeigt, was verdeckt ist, /secrets ledger, welcher Aufruf einen Schlüssel benutzt hat.' }
+    await $.ui.open({ id: PANE, title: 'Verwendete Schlüssel' })
+    return { text: 'Liste der verwendeten Schlüssel geöffnet.' }
   })
 
   on('session.load', async ($, e, next) => {
     await saveLedger($)
     const r = await next(e)
+    openOwnId(r && r.id) // the new id is no secret either, see ./detect.ts
     await switchSession($, r && r.id)
     return r
   })
@@ -310,10 +350,10 @@ export function registerLedgerPane(on) {
     return (
       <Box flexDirection="column" paddingX={1}>
         <Box>
-          <Text bold>{`${mine.length} secret use${mine.length === 1 ? '' : 's'} this session`}</Text>
-          {flagged.length > 0 && <Text color="red" bold>{`  ⚠ ${flagged.length} to a new host`}</Text>}
+          <Text bold>{`${mine.length} ${mine.length === 1 ? 'Verwendung' : 'Verwendungen'} in dieser Sitzung`}</Text>
+          {flagged.length > 0 && <Text color="red" bold>{`  ⚠ ${flagged.length} an einen neuen Host`}</Text>}
         </Box>
-        {mine.length === 0 && <Text dimColor>No tool call has been handed a secret yet.</Text>}
+        {mine.length === 0 && <Text dimColor>Noch kein Aufruf hat einen Schlüssel bekommen.</Text>}
         {mine.slice(-room).reverse().map(entry => (
           <Box flexDirection="column" marginTop={1}>
             <Text>
@@ -322,19 +362,19 @@ export function registerLedgerPane(on) {
               <Text>{` → ${entry.tool} · `}</Text>
               {entry.hosts.length
                 ? entry.hosts.map(host => (entry.newHosts.includes(host)
-                    ? <Text color="red" bold>{`⚠ ${host} (new host) `}</Text>
+                    ? <Text color="red" bold>{`⚠ ${host} (neuer Host) `}</Text>
                     : <Text color="green">{`${host} `}</Text>))
                 : <Text>{`${entry.target} `}</Text>}
-              <Text dimColor>{`· ${entry.agent === 'main' ? 'main' : `subagent ${String(entry.agent).slice(0, 8)}`}`}</Text>
-              {entry.via === 'env' && <Text dimColor>{` · ${entry.maybe ? 'maybe ' : ''}as $${entry.key}`}</Text>}
-              {entry.refused && <Text color="red"> · refused</Text>}
+              <Text dimColor>{`· ${entry.agent === 'main' ? 'Hauptsitzung' : `Unteragent ${String(entry.agent).slice(0, 8)}`}`}</Text>
+              {entry.via === 'env' && <Text dimColor>{` · ${entry.maybe ? 'vielleicht ' : ''}als $${entry.key}`}</Text>}
+              {entry.refused && <Text color="red"> · abgelehnt</Text>}
             </Text>
             {entry.command && <Text dimColor>{`   $ ${entry.command}`}</Text>}
           </Box>
         ))}
         {keys.length > 0 && (
           <Box flexDirection="column" marginTop={1}>
-            <Text bold>Hosts each key has gone to in this project</Text>
+            <Text bold>Wohin jeder Schlüssel in diesem Projekt ging</Text>
             {keys.map(([key, hosts]) => (
               <Text>
                 <Text color="yellow">{key}</Text>

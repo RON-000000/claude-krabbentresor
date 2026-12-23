@@ -19,14 +19,14 @@
 // the secret goes to (.env by default) and its .gitignore line.
 
 import { psPlain, redact } from './redact.ts'
-import { escapeLiteralTags, keepSecret } from './detect.ts'
+import { escapeLiteralTags, isStandardWord, keepSecret, keepWord, openOwnId } from './detect.ts'
 import { commitBlockReason, isAbsolute, isEnvFile, isWindows } from './commit-guard.js'
 import { detached, inputFor, pageOf, readDelivery, RUN_MS, shownCommand } from './deliver.js'
 import { asksForSecret, NUDGE, RULE } from './asks.js'
 import { crabOf } from './code.ts'
 import { readFavorite } from './shared.ts'
 import { figure } from './figure.ts'
-import { loadLedger, nameKey, recordUse, registerLedgerPane } from './ledger.jsx'
+import { loadLedger, nameKey, recordUse, registerHiddenPane, registerLedgerPane } from './ledger.jsx'
 
 const TOOL = 'mcp__krabbentresor__request_secret'
 const PANE = 'krabbentresor'
@@ -63,6 +63,7 @@ export function register(on, options) {
   const ownCrab = crabOf(String((options && options.lieblingskrabbe) || ''))?.outfit
   redact(on, options || {}, { name: 'krabbentresor', liveTools: [TOOL], onUse: recordUse })
   registerLedgerPane(on)
+  registerHiddenPane(on)
 
   // 1. Give Claude the tool, and teach the vault the secrets already in .env
   on('session.start', async ($, e, next) => {
@@ -71,6 +72,7 @@ export function register(on, options) {
       await registerBox($)
       await registerLedgerCommand($)
     }
+    await learnOwnIds($)
     await learnDotenv($, ['.env'])
     await loadLedger($)
     return next(e)
@@ -94,15 +96,15 @@ export function register(on, options) {
     const command = ps ? psPlain(String(e.command || '')) : String(e.command || '')
     // git run as a command with splatted arguments (git @a) or an argument array (git $a): the guard can't see what it runs
     if (ps && /(?:^|[;&|{(=])[ \t]*(?:[^\s"';&|]*[\\/])?git(?:\.exe)?(?![\w+.-])(?:[^;|&\n]*?[ \t]@|[ \t]+\$)\w/im.test(psMasked(command))) {
-      return { deny: "krabbentresor: the guard can't read git arguments passed as @array, so it can't check for a commit. Write the git arguments out in full." }
+      return { deny: "krabbentresor: Commit nicht prüfbar, darum angehalten. The guard can't read git arguments passed as @array, so it can't check for a commit. Write the git arguments out in full." }
     }
     // $env:GIT_DIR and the like are checked with quotes kept: 'Env:GIT_INDEX_FILE' is a move too
     if (ps && /\bcommit\b/.test(command) && (/env:[\\/]?GIT_(?!(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)\b)/i.test(command) || PS_MOVES.test(psMasked(command)))) {
-      return { deny: "krabbentresor: this command changes folder in a way the guard can't follow, so it can't check this commit. Commit in a separate call, or name the folder with git -C." }
+      return { deny: "krabbentresor: Commit nicht prüfbar, darum angehalten. Nächster Schritt: Commit in einem eigenen Aufruf mit git -C <Ordner>. This command changes folder in a way the guard can't follow, so it can't check this commit." }
     }
     const why = await commitBlockReason($, ps ? psCalledGit(command).replace(/\\/g, '/').replace(/\b(?:git(?:\.exe)?|cd|pushd|popd)\b/gi, w => w.toLowerCase()) : command)
     return why ? { deny: `krabbentresor: ${why} A pushed key can't be taken back.` } : next(e)
-  }).catch(() => ({ deny: 'krabbentresor: the .env guard failed, so this call is blocked to be safe.' }))
+  }).catch(() => ({ deny: 'krabbentresor: Die .env-Sperre ist ausgefallen, der Aufruf wurde zur Sicherheit angehalten. The .env guard failed, so this call is blocked to be safe.' }))
 
   // 3. A call that reads a .env file: learn its secret values before it runs,
   //    so the redactor hides them in the output even when they look weak
@@ -115,8 +117,8 @@ export function register(on, options) {
 
   // @.env would attach the raw file to your prompt
   on('prompt.mention', { path: /(^|[\\/])\.env(\.[\w.-]+)?$/ }, async ($, e, next) =>
-    isEnvFile(e.path) ? { deny: 'krabbentresor: ask Claude to read .env instead; its secrets come back hidden' } : next(e))
-    .catch(() => ({ deny: 'krabbentresor: the .env guard failed' }))
+    isEnvFile(e.path) ? { deny: 'krabbentresor: Bitte Claude, die .env mit Read zu lesen, dann bleiben die Schlüssel verdeckt' } : next(e))
+    .catch(() => ({ deny: 'krabbentresor: Die .env konnte nicht geprüft werden' }))
 
   // 4. The box. Claude calls the tool: open it, wait for you, save, answer.
   on('tool.call', { tool: TOOL }, async ($, e, next) => {
@@ -238,7 +240,10 @@ export function register(on, options) {
 
   // 6. The net below: an answer that still sends the person to the terminal gets a button
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) offer($, false)
+    if (e.agentId === undefined) {
+      offer($, false)
+      await learnOwnIds($)
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
   on('turn.complete', { reason: 'answer' }, async ($, e, next) => {
@@ -340,7 +345,7 @@ export function isNotFound(err) {
 // surface that attached to a headless one. A name registered again is replaced.
 async function registerLedgerCommand($) {
   try {
-    await $.command.register({ name: 'secrets', description: 'Krabbentresor: /secrets ledger zeigt jeden Aufruf, der einen Schlüssel benutzt hat' })
+    await $.command.register({ name: 'secrets', description: 'Krabbentresor: /secrets zeigt, was verdeckt ist, /secrets ledger jeden Aufruf, der einen Schlüssel benutzt hat' })
   } catch {}
 }
 
@@ -390,6 +395,20 @@ function envFiles(e) {
   return [...direct, ...quoted.filter(isEnvFile), ...named.map(m => m.replace(/^[^\w.\/\\-]/, '')).filter(isEnvFile)]
 }
 
+// This session's own ids stand in the paths of its files: they are no secret
+async function learnOwnIds($) {
+  openOwnId(await $.session.id().catch(() => ''))
+  openOwnId(await $.env.get('CLAUDE_CODE_HOST_SESSION_ID').catch(() => ''))
+}
+
+// A name that says its value is public: NEXT_PUBLIC_MAP_KEY, not REPUBLIC_KEY or PUBLIC_CLIENT_SECRET
+const isPublicName = name => /(?:^|_)(?:PUBLIC|PUBLISHABLE)(?:_|$)/i.test(name) && !/SECRET|PASS|PWD|PRIVATE|CREDENTIAL/i.test(name)
+
+// An address that holds no key: a host made of words with nothing after it, or a
+// plain path on this machine. Any other path may be the secret itself (a webhook).
+const WORDS = String.raw`[a-z]+\d{0,3}(?:-[a-z]+\d{0,3})*`
+const PLAIN_ADDRESS = new RegExp(String.raw`^https?://(?:(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d{1,5})?(?:/${WORDS})*|${WORDS}(?:\.${WORDS})*(?::\d{1,5})?)/?$`)
+
 // Read .env files and hand every secret-named value to the vault, so it is
 // hidden wherever it turns up. Never throws: a file it can't read teaches it
 // nothing, and the redactor still scans the output.
@@ -402,11 +421,12 @@ async function learnDotenv($, files) {
       const path = isAbsolute(f) ? f : cwd + '/' + f
       if (!(await $.fs.exists(path))) continue
       for (const m of (await $.fs.read(path)).matchAll(ASSIGNMENT)) {
-        if (!SECRET_NAME.test(m[2])) continue
+        if (!SECRET_NAME.test(m[2]) || isPublicName(m[2])) continue
         // The value as the file holds it and as it means: a command can print either
         const raw = m[3].trim()
         for (const value of new Set([unquote(raw), raw.replace(/^["']|["']$/g, '')])) {
-          if (value.length >= 6) nameKey(keepSecret(value), m[2])
+          if (value.length < 6 || PLAIN_ADDRESS.test(value)) continue
+          nameKey(isStandardWord(value) ? keepWord(m[2], value) : keepSecret(value), m[2])
         }
       }
     } catch {}

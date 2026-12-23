@@ -10,6 +10,9 @@ import {
   escapeLiteralTags,
   isLiteralTag,
   SECRET_TAG,
+  isGuess,
+  isOpen,
+  learnOpenIds,
   type WalkState,
 } from './detect'
 
@@ -40,6 +43,11 @@ export type Host = {
 }
 
 const SUBAGENT_TOOLS = ['Agent', 'Task']
+
+// The server of an MCP tool. A name that can be cut in two ways names none.
+const serverOf = (tool: string): string | undefined => /^mcp__((?:(?!__).)+)__(?:(?!__).)+$/.exec(tool)?.[1]
+// An argument that holds an id: id, fileId, file_id, messageIds
+const ID_ARGUMENT = /^(?:ids?|[A-Za-z][\w-]*(?:I[Dd]s?|[_-]ids?))$/
 
 // Attachments that carry text from outside the engine's own prose: a file,
 // a diff of a file, a queued prompt. These get the full scrub, emails too.
@@ -179,6 +187,21 @@ function looksBinary(text: string): boolean {
   return head.includes('\u0000') || (head.match(/�/g)?.length ?? 0) > 8
 }
 
+// Puts back the ids a server handed out itself, in a call to that same server:
+// a placeholder alone in an argument that holds an id, never one inside a text.
+function swapIds(value: unknown, isTheirs: (tag: string) => boolean, onSwap: (v: string) => void, key = '', depth = 0): unknown {
+  if (typeof value === 'string') {
+    if (!ID_ARGUMENT.test(key) || !isTheirs(value)) return value
+    const id = restore(value)
+    onSwap(id)
+    return id
+  }
+  if (value === null || typeof value !== 'object' || depth > 8) return value
+  if (Array.isArray(value)) return value.map((v) => swapIds(v, isTheirs, onSwap, key, depth + 1))
+  if (Object.getPrototypeOf(value) !== Object.prototype) return value
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, swapIds(v, isTheirs, onSwap, k, depth + 1)]))
+}
+
 export const register: Register = (on, options) => redact(on, options, { name: 'transcript-redactor' })
 
 export function redact(on: Parameters<Register>[0], options: Parameters<Register>[1], host: Host): void {
@@ -193,12 +216,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     if (cfg.pii) out = scrubPii(out, cfg)
     return out
   }
+  // Which placeholders stand for a value each MCP server handed out
+  const handedOut = new Map<string, Set<string>>()
   const secretsOnly = (text: string): string => (cfg.secrets ? scrubSecrets(text, cfg) : text)
   // An `allowUrlHosts` entry that is not a host name is said once, not dropped silently.
   let warnedHosts = cfg.allowUrlRejected.length === 0
 
   // Counts the values hidden, not the placeholders that stand for quoted text.
   const countHidden = (tags: Set<string>): number => [...tags].filter((t) => !isLiteralTag(t)).length
+
+  const hidden = (n: number): string => (n === 1 ? '1 Wert verdeckt' : `${n} Werte verdeckt`)
 
   // 1. What the user types. A pasted key never reaches the model as itself,
   //    and neither does the context a hook above attached to the prompt.
@@ -210,12 +237,21 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     const n = countHidden(tags)
     if (!warnedHosts) {
       warnedHosts = true
-      $.ui.toast(`${host.name}: allowUrlHosts ignored ${cfg.allowUrlRejected.join(', ')} (not a host name)`)
+      $.ui.toast(`${host.name}: ${cfg.allowUrlRejected.join(', ')} ist kein Hostname und wird übergangen («Pfade auf diesen Hosts nie verdecken»)`)
     }
-    if (n > 0 && cfg.notify) $.ui.toast(`${host.name}: hid ${n} value(s) from the prompt`)
+    if (n > 0 && cfg.notify) $.ui.toast(`${host.name}: ${hidden(n)} in deiner Nachricht`)
     if (tags.size === 0) return next(e)
     return next({ ...e, text: value.text, ...(value.context ? { context: value.context } : {}) })
-  }).catch(($, e, next) => (next.called ? next(e) : { drop: `${host.name} failed to scan this prompt, so it was not sent.` }))
+  }).catch(($, e, next) => (next.called ? next(e) : { drop: `${host.name}: Die Nachricht konnte nicht geprüft werden und wurde nicht gesendet.` }))
+
+  const fromServer = (server: string | undefined, scan: () => unknown): unknown => {
+    if (server === undefined) return scan()
+    const { value, tags } = collect(scan)
+    const known = handedOut.get(server) ?? new Set<string>()
+    for (const t of tags) if (isGuess(t)) known.add(t)
+    if (known.size > 0) handedOut.set(server, known)
+    return value
+  }
 
   // 2. Every tool call. On the way in, a placeholder becomes its real value,
   //    but only for a tool that runs on this machine. On the way out, the
@@ -242,10 +278,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
           })
     const rehideHanded = (text: string): string => {
       let out = text
-      for (const v of [...handed].sort((a, b) => b.length - a.length)) if (v.length >= 4 && out.includes(v)) out = out.split(v).join(mint('SECRET', v))
+      for (const v of [...handed].sort((a, b) => b.length - a.length)) if (v.length >= 4 && !isOpen(v) && out.includes(v)) out = out.split(v).join(mint('SECRET', v, 'seen'))
       return out
     }
-    const input = isLocal ? (walk({ ...e }, restoreTracked) as typeof e) : e
+    const server = serverOf(e.tool)
+    const theirs = cfg.restore && server !== undefined ? handedOut.get(server) : undefined
+    const input = isLocal
+      ? (walk({ ...e }, restoreTracked) as typeof e)
+      : theirs
+        ? (swapIds({ ...e }, (tag) => theirs.has(tag) && isGuess(tag), (v) => handed.add(v)) as typeof e)
+        : e
     if (SHELLS.has(e.tool) && [...handed].some((v) => SHELL_ACTIVE.test(v) || (e.tool === 'PowerShell' && POWERSHELL_ACTIVE.test(v)))) {
       return {
         deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into ${e.tool}, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
@@ -281,8 +323,10 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       memo.set(s, out)
       return out
     }
+    // A link in one field names the id that stands alone in another
+    if (server !== undefined && cfg.secrets) walk(r.result, (s) => (guard(s, next), learnOpenIds(s), s))
     const { value, tags } = collect(() => ({
-      result: walk(r.result, clean, st),
+      result: fromServer(server, () => walk(r.result, clean, st)),
       text: r.text === undefined ? undefined : clean(r.text),
       context: r.context?.map(clean),
     }))
@@ -292,18 +336,17 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     if (st.incomplete) return { deny: `${host.name}: a secret sits in a part of this result it cannot rewrite (too deep, or not plain data). Narrow the call and retry.` }
 
     const n = countHidden(tags)
-    if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${host.name}: hid ${n} value(s)`)
+    if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${host.name}: ${hidden(n)}`)
     const context = value.context ? { context: value.context } : {}
-    if (r.isError) return { isError: true as const, result: value.result, text: value.text, ...context }
+    // Core holds a new { isError } against the tool's output schema, which an
+    // error text does not fit: the model would read only that complaint. A deny
+    // after an error reaches it as the plain error. It has no place for context.
+    if (r.isError) {
+      const said = value.text ?? (typeof value.result === 'string' ? value.result : JSON.stringify(value.result))
+      return { deny: [said, ...(value.context ?? [])].filter(Boolean).join('\n\n') || 'Error' }
+    }
     return { result: value.result, ...context } as typeof r
-  }).catch(async ($, e, next) => {
-    // Nothing ran yet: refuse the call. The tool answered: withhold it.
-    if (!next.called) return { deny: WITHHELD }
-    const r = await next(e)
-    if (r.deny !== undefined) return { deny: WITHHELD }
-    if (r.isError) return { isError: true as const, result: WITHHELD, text: WITHHELD }
-    return { deny: WITHHELD }
-  })
+  }).catch(() => ({ deny: WITHHELD })) // Nothing ran yet: refused. The tool answered: withheld.
 
   // 3. The blocks attached to the first message (CLAUDE.md and friends).
   //    Secrets only: the email in there is the user's own, and the engine
@@ -356,14 +399,14 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       // but unreadable (too large, say) cannot be checked, so it is refused.
       if (!(await $.fs.exists(e.path))) return next(e)
       if (MEDIA_FILE.test(e.path)) return next(e)
-      return { deny: `${host.name}: could not check this file for secrets; ask Claude to Read it instead` }
+      return { deny: `${host.name}: Die Datei konnte nicht auf Schlüssel geprüft werden. Bitte Claude, sie mit Read zu lesen` }
     }
     if (looksBinary(text)) return next(e)
     guard(text, next)
     const { tags } = collect(() => scrubSecrets(text, cfg))
-    if (tags.size > 0) return { deny: `${host.name}: this file holds a secret; ask Claude to Read it instead, so the value is replaced by a placeholder` }
+    if (tags.size > 0) return { deny: `${host.name}: In dieser Datei steht ein Schlüssel. Bitte Claude, sie mit Read zu lesen, dann steht dort ein Platzhalter` }
     return next(e)
-  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${host.name}: could not check this file for secrets` }))
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${host.name}: Die Datei konnte nicht auf Schlüssel geprüft werden` }))
 
   // 6. A subagent's task. The model only ever holds placeholders, and the
   //    Agent tool gets no restore, so this is a second layer: a value that
