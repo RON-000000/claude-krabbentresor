@@ -1,0 +1,13 @@
+{
+  "name": "claude-krabbentresor",
+  "owner": {
+    "name": "RON-000000"
+  },
+  "plugins": [
+    {
+      "name": "krabbentresor",
+      "source": "./",
+      "description": "API-Schlüssel eingeben, ohne dass Claude sie sieht. Fork von secret-box"
+    }
+  ]
+}
