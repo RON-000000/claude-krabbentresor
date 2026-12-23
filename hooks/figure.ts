@@ -3,6 +3,7 @@ export const POSES = {
   denken: 'überlegt', lesen: 'liest', suchen: 'sucht', web: 'schaut ins Netz', schreiben: 'schreibt', bauen: 'baut um',
   laufen: 'führt aus', testen: 'testet', packen: 'packt ein', reden: 'gibt weiter', planen: 'plant', zaubern: 'nutzt ein Werkzeug',
   bewachen: 'passt auf', wegschauen: 'schaut weg',
+  kasse: 'steht an der Kasse', frieren: 'ist eingefroren',
   warten: 'wartet', kaffee: 'macht Pause', schlafen: 'döst',
   ziel: 'fertig', pokal: 'fertig', konfetti: 'fertig', fehler: 'Fehler', aufgeben: 'abgebrochen',
 } as const
@@ -178,6 +179,13 @@ export function figure(pose: Pose, outfit: Outfit, motion = true): string {
     case 'zaubern': arms = left; mood = 'up'; front = `<g class="hit">${raised}${art(['....kw', '...kk.', '..kk..', '.kk...'], 12, 2)}</g><g class="tw1">${art(['..y..', '.yyy.', '..y..'], 15.5, 0)}</g><g class="tw0">${art(['.m.', 'mmm', '.m.'], 17, 3.5)}</g>`; break
     case 'bewachen': face = eyes.open(0.25); front = art(['..ssss..', '.ss..ss.', '.ss..ss.', 'yyyyyyyy', 'yyykkyyy', 'yyykkyyy', 'yyyyyyyy', 'oooooooo'], 13.5, 7); break
     case 'wegschauen': face = ''; arms = r(2, 7, 2, 1.5, base) + r(12, 7, 2, 1.5, base); front = `<g class="slow">${r(4, 5.75, 3.25, 2.25, shade)}${r(8.75, 5.75, 3.25, 2.25, shade)}${r(5.25, 5.75, 0.25, 1.5, base)}${r(6.25, 5.75, 0.25, 1.5, base)}${r(9.75, 5.75, 0.25, 1.5, base)}${r(10.75, 5.75, 0.25, 1.5, base)}</g>`; break
+    case 'kasse': face = eyes.open(0.25, 0.25); front = art(['.gggggg.', '.gwwwwg.', '.gwkkwg.', 'gggggggg', 'gsgsgsgg', 'gggggggg', 'gsgsgsgg', 'GGGGGGGG', 'GGGyyGGG'], 13.5, 8.5) + `<g class="wave">${art(['.yy.', 'yoyy', 'yoyy', '.yy.'], 14.5, 4.5)}</g>`; break
+    case 'frieren':
+      face = eyes.open()
+      mood = 'a'
+      // The ice goes over everything, hat and all, so it is drawn last.
+      front = `<g opacity=".5">${r(1, 0, 14, 13, '#a9dcf3')}</g>${r(1, 0, 14, 0.5, '#e3f5fd')}${r(1, 0.5, 0.5, 12.5, '#e3f5fd')}${r(14.5, 0.5, 0.5, 12.5, '#7dbcdc')}${r(1.5, 12.5, 13, 0.5, '#7dbcdc')}${art(['....w', '...w.', '..w..', '.w...', 'w....'], 2.25, 1.25)}${art(['..w', '.w.', 'w..'], 12.25, 9.5)}`
+      break
     case 'warten':
       face = eyes.open(0.5)
       arms = left
