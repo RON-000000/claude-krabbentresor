@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { fromMsys, isAbsolute, isEnvFile, isNotARepo, lexical, withoutData } from '../hooks/commit-guard'
 import { isNotFound, WAITS } from '../hooks/register'
+import { makeConfig, scrubSecrets } from '../hooks/detect'
 import { psPlain } from '../hooks/redact'
 
 // Fake keys, built at run time so no key-shaped string sits in the repo
@@ -1242,3 +1243,11 @@ for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'g
     expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)
   })
 }
+
+test('the id of an app session stays readable, a real session token does not', () => {
+  const uuid = ['1f2e3d4c', '5b6a', '4789', '8abc', 'def012345678'].join('-')
+  const cfg = makeConfig({})
+  for (const line of [`(session_id: local_${uuid}, name: x)`, `[Titel](#local_${uuid})`]) expect(scrubSecrets(line, cfg)).toBe(line)
+  expect(scrubSecrets(`session_id: local_${uuid}ff`, cfg)).not.toContain(`local_${uuid}ff`)
+  expect(scrubSecrets(`Cookie: sid=${uuid}`, cfg)).not.toContain(uuid)
+})

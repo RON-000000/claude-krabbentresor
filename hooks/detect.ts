@@ -821,6 +821,7 @@ const LETTERS_ONLY = /^[A-Za-z]+$/
 // OpenAI org, a Claude Code session, environment or server tool call. Exact
 // lengths only, and the Anthropic ids start `01`, so any other token after
 // the same prefix is still judged.
+const APP_SESSION = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PUBLIC_SHAPE =
   /^(?:UC[A-Za-z0-9_-]{22}|PL[A-Za-z0-9_-]{16,32}|(?:tx|mm|acc|pot|merch|user)_0000[A-Za-z0-9]{18}|dpl_[A-Za-z0-9]{24,32}|org-[A-Za-z0-9]{24}|team_[A-Za-z0-9]{24}|prj_[A-Za-z0-9]{28}|(?:session|env|srvtoolu)_01[A-Za-z0-9]{22})$/
 
@@ -928,6 +929,8 @@ const DATE_STAMP = /^[A-Z]{0,4}(?:19|20)[0-9]{6}$/
 
 function isPublicId(token: string, named: boolean, cfg: Config): boolean {
   if (PUBLIC_SHAPE.test(token)) return true
+  // Changed in this fork: the ids the Claude apps give their sessions name a conversation and open nothing.
+  if (APP_SESSION.test(token)) return true
   if (cfg.allowPrefix.some((p) => token.startsWith(p))) return true
   if (!PUBLIC_PREFIX.test(token) || NOT_PUBLIC.test(token)) return false
   if (cfg.denyPrefix.some((p) => token.startsWith(p))) return false

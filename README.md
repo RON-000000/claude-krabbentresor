@@ -30,7 +30,7 @@ Der Tresor schützt vor Versehen, nicht vor Missbrauch. Der Platzhalter ist ein 
 
 ## Fork
 
-Das ist ein Fork von [secret-box](https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/secret-box) 0.6.0 von Ray Amjad (MIT, Stand `645a84f`). Die Schutzlogik stammt von dort und ist unverändert. Neu sind die Krabbe, die deutsche Oberfläche und eine Korrektur: Fügt man in der Mitte des verdeckten Felds etwas ein, wird der Schlüssel richtig gespeichert.
+Das ist ein Fork von [secret-box](https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/secret-box) 0.6.0 von Ray Amjad (MIT, Stand `645a84f`). Die Schutzlogik stammt von dort. Neu sind die Krabbe, die deutsche Oberfläche und zwei Korrekturen: Kennungen von Claude-Sitzungen gelten nicht mehr als Schlüssel. Und: Fügt man in der Mitte des verdeckten Felds etwas ein, wird der Schlüssel richtig gespeichert.
 
 Nicht zusammen mit secret-box installieren, beide machen dasselbe.
 
