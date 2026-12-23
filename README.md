@@ -9,7 +9,7 @@ Claude benutzt deine API-Schlüssel, ohne sie zu sehen. Braucht Claude einen, ö
 - **Link zur richtigen Seite.** Musst du den Schlüssel zuerst erstellen, steht der Link im Feld. Es bleibt 30 Minuten offen.
 - **Auffangnetz.** Schickt dich Claude trotzdem ins Terminal, erscheint über dem Eingabefeld der Knopf «Im Tresor eingeben».
 - Schlüssel, die ein Befehl ausgibt, werden durch Platzhalter ersetzt.
-- Commits mit `.env` werden verweigert. Entsteht die `.env` erst im selben Befehl wie der Commit, sieht er sie womöglich nicht. Lässt sich ein Commit nicht prüfen, hält der Tresor ihn an und nennt den nächsten Schritt.
+- Commits mit `.env` werden verweigert. Schreibt ein Befehl eine `.env` und nimmt danach alles in Git auf (`echo … > .env && git add -A`), hält ihn der Tresor an, ausser Git ignoriert die Datei. Schreibt ein Skript wie `npm run setup` die Datei, sieht er das nicht. Lässt sich ein Commit nicht prüfen, hält der Tresor ihn an und nennt den nächsten Schritt.
 - `/secrets` zeigt, was in dieser Sitzung verdeckt ist. Ist ein Wert harmlos, macht ihn «Kein Geheimnis» bis zum Ende der Sitzung lesbar. Bekannte Schlüssel haben diesen Knopf nicht.
 - `/secrets ledger` zeigt, welcher Aufruf welchen Schlüssel benutzt hat.
 

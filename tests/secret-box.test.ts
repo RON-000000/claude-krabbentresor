@@ -1362,3 +1362,381 @@ test('the id of an app session stays readable, a real session token does not', (
   expect(scrubSecrets(`session_id: local_${uuid}ff`, cfg)).not.toContain(`local_${uuid}ff`)
   expect(scrubSecrets(`Cookie: sid=${uuid}`, cfg)).not.toContain(uuid)
 })
+
+// ------------------------------------------------ version 0.3.1
+// The repository is read before the command runs, so a .env the command makes
+// itself is not there yet. git here answers for a session in /repo, beside the
+// repository /other: `ignored` and `tracked` are paths, `files` what $.fs reads.
+function madeStub(on: any, opts: { ignored?: string[]; tracked?: string[]; files?: Record<string, string>; dirs?: string[]; argvs?: string[][]; envs?: unknown[]; notARepo?: string[] } = {}) {
+  on('tool.call', () => ({ result: 'ran' }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('env.get', (_$: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? '/home/dana' : undefined }))
+  on('fs.exists', (_$: unknown, e: { path: string }) => ({ value: opts.files?.[e.path] !== undefined }))
+  on('fs.read', (_$: unknown, e: { path: string }) => ({ value: opts.files?.[e.path] ?? '' }))
+  on('fs.stat', (_$: unknown, e: { path: string }) => ({ value: { kind: opts.dirs?.includes(e.path) ? 'dir' : 'file', size: 0, mtimeMs: 0, isLink: false } }))
+  on('process.run', (_$: unknown, e: { argv: string[]; init?: { env?: unknown } }) => {
+    opts.argvs?.push([...e.argv])
+    const dir = e.argv[1] === '-C' ? e.argv[2] : '/repo'
+    const say = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr } })
+    if (opts.notARepo?.includes(dir)) return say(128, '', 'fatal: not a git repository (or any of the parent directories): .git')
+    const path = e.argv.at(-1) ?? ''
+    if (e.argv.includes('check-ignore')) {
+      opts.envs?.push(e.init?.env)
+      // As git 2.51 does
+      if ((e.init?.env as Record<string, string>)?.GIT_LITERAL_PATHSPECS === '1') return say(128, '', `fatal: ${path}: pathspec magic not supported by this command: 'literal'`)
+      const top = dir.startsWith('/other') ? '/other' : '/repo'
+      if (!path.startsWith(top + '/')) return say(128, '', `fatal: ${path}: '${path}' is outside repository at '${top}'`)
+      return say(opts.ignored?.includes(path) ? 0 : 1)
+    }
+    if (e.argv.includes('--show-cdup')) return say(0, /^\/(?:repo|other)$/.test(dir) ? '\n' : '../\n')
+    if (e.argv.includes('ls-files') && path !== ':/') return say(0, opts.tracked?.includes(path) ? '.env\0' : '')
+    return say(0)
+  })
+}
+const MADE = 'nimmt danach'
+const denied = async ($: any, command: string) => (await call($, { tool: 'Bash', command })).deny ?? ''
+
+for (const command of [
+  'echo KEY=1 > .env && git add -A && git commit -m x',
+  'echo KEY=1 > .env; git add -A; git commit -m x',
+  'echo KEY=1 > .env\ngit add -A\ngit commit -m x',
+  'echo KEY=1 > .env && git add -A',
+  'echo KEY=1 >.env && git add .',
+  'echo KEY=1 >> .env.local && git add --all && git commit -m x',
+  'echo KEY=1 >| .env && git add -A && git commit -m x',
+  'echo KEY=1 &> .env && git add -A',
+  'echo KEY=1 >& .env && git add -A',
+  '> .env echo KEY=1 && git add -A',
+  'echo KEY=1 1> .env && git add -A',
+  'echo KEY=1 | tee .env && git add -A',
+  'echo KEY=1 | tee -a log.txt .env >/dev/null; git add -A',
+  'cp .env.example .env && git add -A && git commit -m x',
+  'cp .env.example .env 2>/dev/null; git add -A',
+  'cp -n -- .env.example .env; git add -A',
+  'cp .env{.example,} && git add -A',
+  'cp ../a/.env . && git add -A',
+  'cp ../a/.env config/ && git add -A',
+  'cp -t config ../a/.env && git add -A',
+  'cp ../a/.env* . && git add -A',
+  'mv env.txt .env && git add -A',
+  'sudo -n install -m 600 env.txt .env && git add -A',
+  'timeout 5 cp env.txt .env && git add -A',
+  'ln -s ../a/.env && git add -A',
+  'ln -s ../a/env .env && git add -A',
+  'touch .env && git add -A',
+  'dd if=a of=.env && git add -A',
+  "sed -n 'w .env' a.txt && git add -A",
+  "sed 's/a/b/w .env' a.txt && git add -A",
+  "cat > .env <<'EOF'\nKEY=1\nEOF\ngit add -A && git commit -m x",
+  'cat <<EOF > .env\nKEY=1\nEOF\ngit add -A',
+  'echo KEY=1 > ".env" && git add -A',
+  `echo KEY=1 > .e"n"'v' && git add -A`,
+  'echo KEY=1 > .en\\v && git add -A',
+  "echo KEY=1 > $'\\x2eenv' && git add -A",
+  "echo KEY=1 > $'\\056env' && git add -A",
+  'echo KEY=1 > ./config/../.env && git add -A',
+  'F=.env; echo KEY=1 > $F; git add -A',
+  'for f in .env .env.local; do echo KEY=1 > $f; done; git add -A',
+  'for i in v x; do echo KEY=1 > .en$i; done; git add -A',
+  'echo KEY=1 > "$D/.env"; git add -A',
+  'mkdir -p x && F=.env; echo KEY=1 > $F; git add -A',
+  '[ -n "$F" ] || F=.env; echo KEY=1 > $F; git add -A',
+  'echo KEY=1 > "${OUT:-.env}"; git add -A',
+  'cd sub && echo KEY=1 > .env && git add -A && git commit -m x',
+  'echo KEY=1 > /repo/sub/.env && git -C /repo add -A && git -C /repo commit -m x',
+  'cd /other && echo KEY=1 > .env && git add -A && git commit -m x',
+  'echo KEY=1 > /other/.env; git -C /other add .',
+  '(cd sub; echo KEY=1 > .env); git add -A',
+  'if true; then echo KEY=1 > .env; fi; git add -A',
+  "bash -c 'echo KEY=1 > .env' && git add -A",
+  'bash -c "echo $K > .env; git add -A; git commit -m x"',
+  "sh <<'EOF'\necho KEY=1 > .env\nEOF\ngit add -A",
+  "eval 'echo KEY=1 > .env' && git add -A",
+  'x=$(echo KEY=1 > .env) && git add -A',
+  'for i in 1 2; do git add -A; git commit -m x; echo KEY=1 > .env; done',
+  'f() { git add -A; git commit -m x; }; echo KEY=1 > .env; f',
+  'echo KEY=1 > .env && git add :/',
+  'echo KEY=1 > config/.env && git add config',
+  'echo KEY=1 > config/.env && git add -v ./config/ src/a.ts',
+  `echo KEY=1 > config/.e"n"v && git add 'conf*'`,
+  'echo KEY=1 > .en\\v && git ls-files -o | xargs git add',
+  'echo KEY=1 > .env && git add -A sub ..',
+  'echo KEY=1 > .env && rm .env.local && git add -A',
+  'echo KEY=1 > .env; false && rm .env; git add -A',
+  'echo KEY=1 > .env; rm .env || true; echo KEY=2 > .env; git add -A',
+]) {
+  test(`a .env made and staged by one command is stopped: ${JSON.stringify(command)}`, async ($, on) => {
+    madeStub(on)
+    const deny = await denied($, command)
+    expect(deny).toMatch(/^krabbentresor: Angehalten: /)
+    expect(deny).toContain(MADE)
+    expect(deny).toContain('Nächster Schritt')
+  })
+}
+
+for (const command of [
+  'echo KEY=1 > .env && git add src/a.ts && git commit -m x',
+  'echo KEY=1 > .env && git add src && git commit -m x',
+  'echo KEY=1 > .env && git commit -m x',
+  'echo KEY=1 > .env && git add -An',
+  'echo KEY=1 > .env && git add -u && git commit -m x',
+  'echo KEY=1 > .env && git commit -am x',
+  'echo KEY=1 > .env && git commit -m "a" src/a.ts',
+  'cat .env && git add -A && git commit -m x',
+  'cat < .env && git add -A && git commit -m x',
+  'cat .env > /dev/null 2>&1; git add -A; git commit -m x',
+  'node --env-file=.env app.js > out.txt && git add -A && git commit -m x',
+  'source .env && git add -A && git commit -m x',
+  '[ -f .env ] && test -s .env; git add -A && git commit -m x',
+  'touch -r .env a.txt && git add -A',
+  'cp .env.example .env.sample && git add -A && git commit -m x',
+  'echo KEY= > .env.example && git add -A && git commit -m x',
+  'cp .env /tmp/save.txt; git add -A && git commit -m x',
+  'git add -A && git commit -m "echo KEY=1 > .env"',
+  'git add -A && git commit -m "Stop: echo K > .env; git add -A; git commit -m x"',
+  'echo "never run: echo K > .env && git add -A" >> notes.md; git add -A; git commit -m x',
+  "cat > notes.md <<'EOF'\necho KEY=1 > .env\ngit add -A\ngit commit -m x\nEOF\ngit add -A && git commit -m x",
+  "git add -A && git commit -m \"$(cat <<'EOF'\nNo > .env any more, cp a .env and git add -A\nEOF\n)\"",
+  "grep -rn '> .env' src; git add -A; git commit -m x",
+  "grep -rn 'cp a .env' src; git add -A; git commit -m x",
+  "sed -n '1,5p' .env; git add -A; git commit -m x",
+  'git add -A && git commit -m x && echo KEY=1 > .env',
+  'git add -A; git commit -m x; cp .env.example .env',
+  'git add -A && echo KEY=1 > .env && git commit -m x',
+  'echo KEY=1 > /tmp/x/.env; git add -A; git commit -m x',
+  'echo KEY=1 > ~/.env; git add -A; git commit -m x',
+  'cp ../.env /tmp/x/; git add -A; git commit -m x',
+  'echo KEY=1 > .env; git -C /other add -A',
+  'echo KEY=1 > .env; npm test; rm -f .env; git add -A; git commit -m x',
+  'echo KEY=1 > .env && npm test && rm .env && git add -A && git commit -m x',
+  'npm run setup && git add -A && git commit -m x',
+  './setup.sh .env && git add -A && git commit -m x',
+  'ssh host "echo K > .env" && git add -A && git commit -m x',
+  // .gitignore written first, readable for sure
+  "echo '.env' > .gitignore && echo KEY=1 > .env && git add -A && git commit -m x",
+  'echo .env >> .gitignore; echo KEY=1 > .env; git add -A; git commit -m x',
+  'echo KEY=1 > .env; echo ".env*" >> .gitignore; git add -A; git commit -m x',
+  "printf 'node_modules\\n.env\\n' > .gitignore && echo KEY=1 > .env && git add -A && git commit -m x",
+  "printf '%s\\n' node_modules .env > .gitignore && touch .env && git add -A",
+  "cat > .gitignore <<'EOF'\nnode_modules/\n.env*\n!.env.example\nEOF\ncp .env.example .env\ngit add -A\ngit commit -m x",
+  'grep -qxF .env .gitignore || echo .env >> .gitignore; echo KEY=1 > .env; git add -A',
+  'echo .env >> .gitignore; cp ../a/.env apps/web/.env; git add -A',
+  'echo .env >> .gitignore; for i in v x; do echo KEY=1 > .en$i; done; git add -A',
+  'echo KEY=1 > "$D/.env"; git add a.ts; git commit -m x',
+  'npm test > "$LOG"; git add -A; git commit -m x',
+]) {
+  test(`no false alarm for a .env: ${JSON.stringify(command)}`, async ($, on) => {
+    madeStub(on, { files: { '/repo/.gitignore': 'node_modules\n' } })
+    expect(await denied($, command)).toBe('')
+  })
+}
+
+// A .gitignore written on the way, but not surely one that covers the file
+for (const command of [
+  'echo node_modules > .gitignore && echo KEY=1 > .env && git add -A',
+  'false && echo .env > .gitignore; echo KEY=1 > .env; git add -A',
+  'echo $LINES_TO_IGNORE > .gitignore; echo KEY=1 > .env; git add -A',
+  "printf '.env\\n!.env\\n' > .gitignore; echo KEY=1 > .env; git add -A",
+  'echo .env > .gitignore; echo x > .gitignore; echo KEY=1 > .env; git add -A',
+  'echo .env > .gitignore; rm .gitignore; echo KEY=1 > .env; git add -A',
+  'echo .env > .gitignore; git checkout -- .gitignore; echo KEY=1 > .env; git add -A',
+  'echo .env > docs/.gitignore; echo KEY=1 > .env; git add -A',
+  'echo .env > .gitignore; echo KEY=1 > .env; git add -Af',
+  'echo KEY=1 > .env; git add -A; echo .env > .gitignore',
+  'echo ".env.local" >> .gitignore; echo KEY=1 > .env; git add -A',
+  'true || echo .env >> .gitignore; echo KEY=1 > .env; git add -A',
+  'echo /.env > .gitignore; echo KEY=1 > config/.env; git add -A',
+  "printf '.env\\n!config/*\\n' > .gitignore; echo KEY=1 > config/.env; git add -A",
+  'echo .env > ../.gitignore; echo KEY=1 > .env; git add -A',
+]) {
+  test(`a .gitignore that does not surely cover the .env stops: ${command}`, async ($, on) => {
+    madeStub(on)
+    expect(await denied($, command)).toContain(MADE)
+  })
+}
+test('the reason names the .gitignore when the command writes one', async ($, on) => {
+  madeStub(on)
+  expect(await denied($, 'echo $X > .gitignore; echo KEY=1 > .env; git add -A')).toContain('.gitignore aus demselben Befehl')
+})
+test('a line added to a .gitignore with no line end does not count: it joins the last one', async ($, on) => {
+  madeStub(on, { files: { '/repo/.gitignore': 'node_modules' } })
+  expect(await denied($, 'echo .env >> .gitignore; echo KEY=1 > .env; git add -A')).toContain(MADE)
+})
+test('a .gitignore nearer to the .env may say otherwise, so the one above does not count', async ($, on) => {
+  madeStub(on, { files: { '/repo/config/.gitignore': '!.env\n' } })
+  expect(await denied($, 'echo .env > .gitignore; echo KEY=1 > config/.env; git add -A')).toContain(MADE)
+})
+for (const command of ['echo .env > .gitignore; echo KEY=1 > .env; git add -A', 'echo KEY=1 > .env; git add -u', 'echo KEY=1 >> .env; git commit -am x', "sed -i '' 's/a/b/' .env; git commit -qam x", 'echo KEY=1 > .env; git commit -m x .']) {
+  test(`a tracked .env is stopped: ${command}`, async ($, on) => {
+    madeStub(on, { tracked: ['/repo/.env'] })
+    expect(await denied($, command)).toContain(MADE)
+  })
+}
+
+test('an ignored .env passes, asked in the folder that is staged', async ($, on) => {
+  const argvs: string[][] = []
+  const envs: unknown[] = []
+  madeStub(on, { ignored: ['/repo/.env', '/other/sub/.env'], argvs, envs })
+  expect(await denied($, 'echo KEY=1 > .env && git add -A && git commit -m x')).toBe('')
+  expect(argvs[0]).toEqual(['git', 'check-ignore', '-q', '--', '/repo/.env'])
+  expect(envs[0]).toMatchObject({ LC_ALL: 'C' })
+  argvs.length = 0
+  expect(await denied($, 'cd /other/sub && echo KEY=1 > .env && git add -A && git commit -m x')).toBe('')
+  expect(argvs[0]).toEqual(['git', '-C', '/other/sub', 'check-ignore', '-q', '--', '/other/sub/.env'])
+  expect(await denied($, 'echo node_modules >> .gitignore; echo KEY=1 > .env && git add -A && git commit -m x')).toBe('')
+})
+for (const command of [
+  'echo KEY=1 > .env; git add -A -f', 'echo KEY=1 > .env; git add --force .', 'echo KEY=1 > .env; git -c core.excludesFile=/dev/null add -A',
+  'echo a > .gitignore; echo KEY=1 > .env; git add -A', 'rm .gitignore; echo KEY=1 > .env; git add -A', "echo '!.env' >> .gitignore; echo KEY=1 > .env; git add -A",
+  'echo KEY=1 > .env; git --work-tree=/x add -A', 'echo KEY=1 > .env; GIT_DIR=/x git add -A',
+]) {
+  test(`an ignored .env is stopped when the command may undo that: ${command}`, async ($, on) => {
+    madeStub(on, { ignored: ['/repo/.env'] })
+    expect(await denied($, command)).toContain(MADE)
+  })
+}
+test('a folder known to be one takes the .env, a file does not', async ($, on) => {
+  madeStub(on, { dirs: ['/repo/config'] })
+  expect(await denied($, 'cp ../a/.env config; git add -A')).toContain(MADE)
+  expect(await denied($, 'cp ../a/.env plain.txt; git add -A')).toBe('')
+})
+test('where git cannot say whether the .env is ignored, the reason says so', async ($, on) => {
+  madeStub(on, { notARepo: ['/new'] })
+  expect(await denied($, 'cd /new && git init && echo KEY=1 > .env && git add -A')).toContain('nicht prüfbar')
+})
+test('a glob that cannot match the .env passes, one that can does not', async ($, on) => {
+  madeStub(on)
+  expect(await denied($, 'cp a.txt .e"nv"; git add src/*.ts')).toBe('')
+  expect(await denied($, 'cp a.txt .e"nv"; git add *')).toContain(MADE)
+})
+test('PowerShell: a .env written and staged by one command is stopped', async ($, on) => {
+  madeStub(on)
+  expect((await call($, { tool: 'PowerShell', command: "'KEY=1' > .env; git add -A; git commit -m x" })).deny).toContain(MADE)
+})
+
+// A loop that only reads git state in folders the shell lists
+const LOOP = `git -C ${DIR} commit -q -m "a" ; cd /path ; for m in */; do echo "$m $(git -C $m status --short | wc -l) $(git -C $m log --format='%an %s' -1)"; done`
+test('a loop that only reads git state needs no resolving', async ($, on) => {
+  const argvs: string[][] = []
+  gitStub(on, { argvs, repos: [DIR] })
+  expect((await call($, { tool: 'Bash', command: LOOP })).deny).toBeUndefined()
+  expect([...new Set(argvs.map(a => a[2]))]).toEqual([DIR])
+})
+test('the commit beside such a loop is still checked', async ($, on) => {
+  gitStub(on, { repos: [DIR], dirty: DIR })
+  expect((await call($, { tool: 'Bash', command: LOOP })).deny).toContain('would include a .env file')
+})
+for (const sub of ['status', 'log -1', 'diff --stat', 'show HEAD', 'rev-parse HEAD', 'ls-files', 'branch', 'branch -a', 'branch --show-current', 'remote -v', 'remote get-url origin', 'stash list', 'worktree list', 'config --get user.name', '--no-pager log', 'status 2>/dev/null']) {
+  test(`git -C $m ${sub} beside a commit runs`, async ($, on) => {
+    gitStub(on, { repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command: `git -C ${DIR} commit -m a; for m in */; do git -C $m ${sub}; done` })).deny).toBeUndefined()
+  })
+}
+for (const sub of ['commit -m x', 'add -A', 'stash', 'stash pop', '$sub', 'x', 'merge a', 'pull', 'branch -D x', 'remote add a b', 'config alias.log commit', '-c core.pager=x log', '-c alias.x=commit x', '--exec-path=/x status', 'log --output=.env', 'diff --ext-diff', '']) {
+  test(`git -C $m ${sub} beside a commit stays stopped`, async ($, on) => {
+    gitStub(on, { repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command: `git -C ${DIR} commit -m a; for m in */; do git -C $m ${sub}; done` })).deny).toContain("couldn't resolve the git -C directory")
+  })
+}
+
+// ---- Found against real git and real shells: verdicts that did not match what was committed
+for (const command of [
+  'echo KEY=1 > .env; git add --al',
+  'echo KEY=1 > .env; "git" add -A; "git" commit -m x',
+  "echo KEY=1 > .env; git 'add' .; git 'commit' -m x",
+  'echo KEY=1 > .env; rm -i .env; git add -A',
+  'curl -s https://example.com/a -o .env && git add -A',
+  'curl -so .env https://example.com/a && git add -A',
+  'curl -o.env https://example.com/a && git add -A',
+  'if true; then f() { git add -A; }; fi; echo KEY=1 > .env; f',
+  'curl --output=.env https://example.com/a && git add -A',
+  'wget -qO .env https://example.com/a; git add -A',
+  'sort -o .env env.txt && git add -A',
+  'openssl rand -hex 8 -out .env; git add -A',
+  'echo KEY=1 > "$PWD/.env"; git add -A',
+  'cd sub; echo KEY=1 > $(pwd)/.env; git add -A',
+  'PWD=config; echo KEY=1 > $PWD/.env; git add -A',
+  'F="$PWD/.env"; echo KEY=1 > "$F"; git add -A',
+  'F=$(pwd)/.env; cp a.txt $F && git add -A',
+  'F="$(git rev-parse --show-toplevel)/.env"; cp a.txt "$F" && git add -A',
+  'F=${1:-.env}; echo KEY=1 > $F; git add -A',
+  'D=$PWD; F=$D/.env; echo KEY=1 > $F; git add -A',
+  'cd sub; F=$PWD/.env; echo KEY=1 > $F; git add -A',
+  'T=$(mktemp -d); T=.; echo KEY=1 > $T/.env; git add -A',
+  'T=$(mktemp -d ./tmpXXX); echo KEY=1 > $T/.env; git add -A',
+  'TMPDIR=.; T=$(mktemp -d); echo KEY=1 > $T/.env; git add -A',
+  'T=$(mktemp -d); cp a.txt $T/.env; cp $T/.env .; git add -A',
+  'echo .env > .gitignore; git clean -fd; echo KEY=1 > .env; git add -A',
+  'echo .env > .gitignore; git stash -u; echo KEY=1 > .env; git add -A',
+]) {
+  test(`a .env made and staged is stopped, also so: ${command}`, async ($, on) => {
+    madeStub(on)
+    expect(await denied($, command)).toContain(MADE)
+  })
+}
+for (const command of [
+  'echo KEY=1 > "$PWD/.env" && git add -A && git commit -m x',
+  'echo KEY=1 > ${PWD}/.env && git add -A',
+  'cp .env.example $(pwd)/.env && git add -A',
+  'F="$PWD/.env"; echo KEY=1 > "$F"; git add -A',
+  'git init -q; echo KEY=1 > .env; git add -A; git commit -m x',
+]) {
+  test(`an ignored .env passes, also so: ${command}`, async ($, on) => {
+    madeStub(on, { ignored: ['/repo/.env'] })
+    expect(await denied($, command)).toBe('')
+  })
+}
+for (const command of [
+  'T=$(mktemp -d); echo KEY=1 > $T/.env; git add -A; git commit -m x',
+  'T=$(mktemp -d) && cp .env.example "$T/.env" && git add -A && git commit -m x',
+  'git add -A; git commit -m x; for d in a; do (cd $d; ls); done; echo KEY=1 > .env',
+  'git add -A; git commit -m x; if (cd sub); then echo KEY=1 > .env; fi',
+  'touch .gitignore; echo .env >> .gitignore; echo KEY=1 > .env; git add -A',
+  'curl -s https://example.com/a -o a.txt; git add -A; git commit -m ".env"',
+  'L=$(date +%s).log; npm test > "$L"; git add -A; git commit -m x',
+  'F="$PWD/.env"; cat "$F" > a.txt; git add -A; git commit -m x',
+]) {
+  test(`no false alarm for a .env, also so: ${command}`, async ($, on) => {
+    madeStub(on)
+    expect(await denied($, command)).toBe('')
+  })
+}
+test('a commit that takes nothing along passes beside a tracked .env', async ($, on) => {
+  madeStub(on, { tracked: ['/repo/.env'] })
+  expect(await denied($, 'echo KEY=1 > .env; git commit --allow-empty -m x')).toBe('')
+})
+test('sed -i.bak leaves a copy that .gitignore may not cover', async ($, on) => {
+  madeStub(on, { ignored: ['/repo/.env'] })
+  for (const flag of ['-i.bak', '-i .bak', '--in-place=.bak', '-Ei.bak']) {
+    expect(await denied($, `sed ${flag} 's/a/b/' .env; git add -A`)).toContain('schreibt .env.bak')
+  }
+  expect(await denied($, "sed -i '' 's/a/b/' .env; git add -A")).toBe('')
+  expect(await denied($, "sed -i 's/a/b/' .env; git add -A")).toBe('')
+})
+test('a repository the command makes in a folder does not have the .gitignore around it', async ($, on) => {
+  madeStub(on, { ignored: ['/repo/.env', '/repo/sub/.env'] })
+  for (const command of ['cd sub; git init -q; echo KEY=1 > .env; git add -A', 'git init -q sub; cd sub; echo KEY=1 > .env; git add -A', 'git -C sub init; echo KEY=1 > sub/.env; git -C sub add -A', 'echo .env > .gitignore; cd sub; git init; echo KEY=1 > .env; git add -A']) {
+    expect(await denied($, command)).toContain('nicht prüfbar')
+  }
+  expect(await denied($, 'cd sub && git init && echo .env > .gitignore && echo KEY=1 > .env && git add -A')).toBe('')
+  expect(await denied($, 'cd sub; echo KEY=1 > .env; git add -A; git init')).toBe('')
+})
+for (const sub of ['fetch -q', 'push', 'tag', 'grep -n foo', 'reflog -3', 'ls-remote --heads origin', 'config user.email']) {
+  test(`git -C $m ${sub} beside a commit runs too`, async ($, on) => {
+    gitStub(on, { repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command: `git -C ${DIR} commit -m a; for m in */; do git -C $m ${sub}; done` })).deny).toBeUndefined()
+  })
+}
+for (const sub of ['fetch --upload-pack=./x', 'push --receive-pack ./x', 'grep -O./x foo', 'config --edit']) {
+  test(`git -C $m ${sub} beside a commit stays stopped too`, async ($, on) => {
+    gitStub(on, { repos: [DIR] })
+    expect((await call($, { tool: 'Bash', command: `git -C ${DIR} commit -m a; for m in */; do git -C $m ${sub}; done` })).deny).toContain("couldn't resolve")
+  })
+}
+test('cd into a folder that cannot be named: reading there is fine, a commit is not', async ($, on) => {
+  gitStub(on, { repos: [DIR] })
+  const run = async (what: string) => (await call($, { tool: 'Bash', command: `git -C ${DIR} commit -m a; for m in */; do (cd "$m" && ${what}); done` })).deny
+  expect(await run('git status -s')).toBeUndefined()
+  expect(await run('git log -1')).toBeUndefined()
+  expect(await run('git log -1 && git commit -m x')).toContain("couldn't resolve the directory")
+})

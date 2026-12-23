@@ -27,7 +27,10 @@ export function isAbsolute(path) {
 // a quoted string or a heredoc body that itself runs git (bash -c '...',
 // ssh host "...", bash <<EOF): a miss there would skip a repository.
 // `spans`, when given, collects where the text is only data (see withoutData).
-function shellCommands(src, spans = null) {
+// `isStrict`: quoted strings and heredocs stay text, whatever they hold.
+// A redirection's target is a word like any other, marked `redir` with its
+// operator when it writes; the 2 of 2> is marked `fd`.
+function shellCommands(src, spans = null, isStrict = false) {
   const out = []
   let i = 0
   const parse = (inSub) => {
@@ -51,9 +54,11 @@ function shellCommands(src, spans = null) {
     // data if it turns out to be a data program whose output is not piped on
     let pending = []
     let owner = { data: false }
+    let redir = null
     const begin = () => {
       cont = false
-      word ??= { parts: [], start: i }
+      word ??= { parts: [], start: i, ...(redir && { redir }) }
+      redir = null
     }
     const part = (p) => {
       begin()
@@ -68,6 +73,7 @@ function shellCommands(src, spans = null) {
     // op: what ends the command (&& || ; | & a newline or ), none at the end)
     const endCmd = (alone = true, op) => {
       endWord()
+      redir = null
       if (words.length) {
         words.sure = alone && sureNext && ctl === 0 && depth === 0 && !inSub
         // For a cd: it runs in this shell, at the top of the command, not
@@ -77,6 +83,8 @@ function shellCommands(src, spans = null) {
         words.top = alone && !afterPipe && ctl === 0 && words.atLevel
         words.prev = lastOp
         words.op = op
+        words.sub = inSub
+        owner.words = words
         lastOp = op
         // Only at the top: in ( ), { }, an if or a loop the output may still be
         // piped on as a whole: { cat <<'EOF'; } | sh. (A ) has already
@@ -104,7 +112,7 @@ function shellCommands(src, spans = null) {
     }
     // A quoted string or heredoc body that runs git is shell code: read it too
     const nested = (text) => {
-      if (gitRuns(text, 'commit|add|stage')) out.push(...unsure(shellCommands(text)))
+      if (!isStrict && gitRuns(text, 'commit|add|stage')) out.push(...unsure(shellCommands(text)))
     }
     const subst = () => {
       // at "$(": read the commands up to the matching ")"
@@ -148,7 +156,7 @@ function shellCommands(src, spans = null) {
       let body = ''
       for (i++; i < src.length && src[i] !== '`'; i++) body += src[i] === '\\' && i + 1 < src.length ? src[++i] : src[i]
       i++
-      out.push(...unsure(shellCommands(body)))
+      out.push(...unsure(shellCommands(body, null, isStrict)))
       part({ sub: src.slice(start, i) })
     }
     const readHeredocs = () => {
@@ -168,6 +176,7 @@ function shellCommands(src, spans = null) {
         }
         // An unquoted delimiter's body still runs $( ) and backticks
         if (h.owner.data && (h.quoted || !/[`]|\$\(/.test(body))) spans.push([from, to])
+        if (h.owner.words) Object.assign(h.owner.words, { body: h.strip ? body.replace(/^\t+/gm, '') : body, bodyQuoted: h.quoted })
         nested(body)
       }
     }
@@ -189,7 +198,8 @@ function shellCommands(src, spans = null) {
       } else if (ch === '&' && src[i + 1] === '>') {
         // &> file: a redirection, not a background job
         endWord()
-        i += src[i + 2] === '>' ? 3 : 2
+        redir = src[i + 2] === '>' ? '>>' : '>'
+        i += redir.length + 1
       } else if (';&|()'.includes(ch)) {
         if (ch === '(') depth++
         if (ch === ')') depth--
@@ -214,9 +224,14 @@ function shellCommands(src, spans = null) {
         }
       } else if (ch === '<' || ch === '>') {
         // a redirection: 2>&1, >&2, <<< ... (its target is the next word)
+        if (word?.parts.every(p => !p.q && /^\d+$/.test(p.lit ?? ''))) word.fd = true
         endWord()
+        const from = i
         while (src[i] === '<' || src[i] === '>') i++
-        if (src[i] === '&') for (i++; /[0-9-]/.test(src[i] || ''); i++);
+        const op = src.slice(from, i)
+        redir = op.includes('>') ? op : null
+        if (op === '>' && src[i] === '|') i++
+        if (src[i] === '&') for (i++; /[0-9-]/.test(src[i] || ''); i++) redir = null
       } else if (ch === "'") {
         let end = src.indexOf("'", i + 1)
         if (end < 0) end = src.length
@@ -229,10 +244,10 @@ function shellCommands(src, spans = null) {
         begin()
         let text = ''
         const from = i + 2
-        for (i += 2; i < src.length && src[i] !== "'"; i++) text += src[i] === '\\' && i + 1 < src.length ? src[++i] : src[i]
+        for (i += 2; i < src.length && src[i] !== "'"; i++) text += src[i] === '\\' && i + 1 < src.length ? src[i] + src[++i] : src[i]
         pending.push([from, i])
         i++
-        part({ lit: text, q: true })
+        part({ lit: ansiText(text), q: true })
       } else if (ch === '"') {
         let text = ''
         part({ lit: '', q: true })
@@ -284,6 +299,13 @@ function shellCommands(src, spans = null) {
   }
   parse(false)
   return out
+}
+
+// $'..' as bash reads it: \x2e, \056 and \u002e are a dot, \n is a line end
+function ansiText(text) {
+  const named = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
+  return text.replace(/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|([0-7]{1,3})|([^]))/g, (_, x, u, o, ch) =>
+    ch !== undefined ? named[ch] ?? ch : String.fromCharCode(parseInt(x ?? u ?? o, o === undefined ? 16 : 8)))
 }
 
 // A word as written, for a message: "$W" shows as $W
@@ -417,7 +439,8 @@ async function values($, vars, name, at, seen) {
 // (null for a value that can't be known). Not in order and never replaced:
 // `false && W=/x`, a loop, or `W=` in a message read as code may or may not
 // run, so the guard checks every directory a -C could be.
-function assignments(cmds) {
+// `isLoose`: a for loop's variable holds the words the loop spells out.
+function assignments(cmds, isLoose = false) {
   const vars = new Map()
   // sureAt: the first command index where an assignment has surely run
   const add = (name, word, at) => {
@@ -447,7 +470,10 @@ function assignments(cmds) {
       add(m[1], { parts: [{ ...w.parts[0], lit: w.parts[0].lit.slice(m[0].length) }, ...w.parts.slice(1)] }, sure)
     }
     // A loop, unset or read sets a variable to something the command can't tell
-    if (/^(for|select)$/.test(first) && words[1]) add(literal(words[1]), null, at)
+    if (/^(for|select)$/.test(first) && words[1]) {
+      const list = isLoose && literal(words[2] ?? { parts: [] }) === 'in' ? words.slice(3).flatMap(braces) : []
+      for (const w of list.length ? list : [null]) add(literal(words[1]), w, at)
+    }
     if (/^(unset|read|mapfile|readarray|getopts)$/.test(first)) {
       for (const w of words.slice(1)) if (!/^-/.test(literal(w) ?? '-')) add(literal(w), null, at)
     }
@@ -461,9 +487,11 @@ function assignments(cmds) {
 // back as { unresolved: the text as written, kind: '-C' or 'cd' }.
 // `cdsWork`: the same if every cd that surely runs also works. What is missing
 // then is a place git runs in only after a cd has failed.
-async function gitDirs($, cmd, cdsWork = false) {
+// `trace`, when given, brings its own `cmds` and gets, for each of them, the
+// directories it may run in (`at`) and those its git call names (`git`).
+async function gitDirs($, cmd, cdsWork = false, trace = null) {
   const dirs = new Map()
-  const cmds = shellCommands(cmd)
+  const cmds = trace?.cmds ?? shellCommands(cmd)
   const vars = assignments(cmds)
   // Where the next command runs if every cd so far in this && chain worked,
   // and where it runs if one of them failed: bash skips the rest of the
@@ -479,6 +507,7 @@ async function gitDirs($, cmd, cdsWork = false) {
   const plain = new Set([''])
   let mode = 'L'
   for (const [index, words] of cmds.entries()) {
+    if (trace) trace.at[index] = cur
     const lead = words.findIndex(w => !LEADS.test(literal(w) ?? '') && !isAssignment(w))
     const moved = lead >= 0 && CD.test(literal(words[lead]) ?? '') ? await cdTargets($, words.slice(lead), vars, index) : undefined
     // eval cd ... moves this shell to a place its text alone can't show
@@ -562,6 +591,12 @@ async function gitDirs($, cmd, cdsWork = false) {
         found = found.flatMap(dir => texts.map(text => join(dir, text)))
         if (found.length > MAX_DIRS) unresolved ??= unquoted(value.raw)
       }
+      if (trace) trace.git[index] = unresolved === null ? found : [{ unresolved, kind: '-C' }]
+      // Where a git that only reads runs does not matter: nothing is staged there
+      if (onlyReads(words.slice(at + 1))) {
+        if (unresolved !== null) continue
+        found = found.filter(dir => typeof dir === 'string')
+      }
       if (unresolved !== null) dirs.set('?' + unresolved, { unresolved, kind: '-C' })
       else for (const dir of found) dirs.set(key(dir), dir)
     }
@@ -576,6 +611,31 @@ async function gitDirs($, cmd, cdsWork = false) {
   // git.exe is run directly, not through Git Bash, so it can't read /e/repo
   const windows = await isWindows($)
   return uniq([...dirs.values()].map(dir => (windows && typeof dir === 'string' ? fromMsys(dir) : dir)))
+}
+
+// Whether git's arguments (after `git`) are a call that can't stage or commit: a
+// subcommand known not to, no setting that could run something, no --output file
+const READS = /^(?:fetch|push|tag|grep|reflog|ls-remote|name-rev|count-objects|status|log|diff|show|rev-parse|rev-list|ls-files|ls-tree|cat-file|describe|shortlog|blame|merge-base|show-ref|for-each-ref|check-ignore)$/
+const LISTS = {
+  branch: /^(?:-[arv]+|--(?:all|remotes|list|show-current|verbose|merged|no-merged|format=.*|sort=.*))$/,
+  remote: /^(?:-v|--verbose|show|get-url|origin|upstream)$/,
+  config: /^(?:--(?:get|get-all|list|local|global|show-origin)|-l|(?:user|remote|branch|core|init)\.[\w./-]+)$/,
+}
+function onlyReads(args) {
+  args = argsOf(args)
+  const texts = args.map(literal)
+  let k = 0
+  for (; k < texts.length && (texts[k] === null || texts[k].startsWith('-')); k++) {
+    if (texts[k] === '-C') k++
+    else if (!/^(?:-C.*|-P|--no-pager|--no-optional-locks|--literal-pathspecs)$/s.test(texts[k] ?? (args[k].parts[0].lit?.startsWith('-C') ? '-C' : ''))) return false
+  }
+  const [sub, ...rest] = texts.slice(k)
+  if (rest.some(t => /^(?:-O|--(?:output|ext-diff|textconv|open-files|upload-pack|receive-pack|exec))/.test(t ?? ''))) return false
+  if (READS.test(sub ?? '')) return true
+  if (sub === 'stash' || sub === 'worktree') return rest[0] === 'list'
+  // config user.name alone reads it, a second word sets it
+  if (sub === 'config' && !(rest.length === 1 && /^\w/.test(rest[0] ?? '')) && !rest.some(t => /^(?:--get|--get-all|--list|-l)$/.test(t ?? ''))) return false
+  return Object.hasOwn(LISTS, sub ?? '') && rest.every(t => t !== null && LISTS[sub].test(t))
 }
 
 // Words before a command that leave it the command: if, then, do ..., and
@@ -828,12 +888,547 @@ function startsProject(cmd) {
 }
 const isMissing = r => r.exitCode === 128 && /^fatal: cannot change to .*: No such file or directory/m.test(String(r.stderr || ''))
 
+// ---- A .env the command makes itself (0.3.1). The repository is read before
+// the command runs, so such a file is in no listing yet. Read from the parsed
+// words: what the command writes, and what it stages after that.
+
+const SHELL = /^(?:sh|bash|zsh|dash|ksh)$/
+// Their arguments name files elsewhere, or are text
+const NOT_A_WRITER = /^(?:ssh|docker|podman|gh|git)$/
+const OUTPUT_OPTION = /^(?:curl|wget|sort|openssl|gpg2?|sops|age|op)$/
+const WRITER = /^(?:tee|touch|truncate|cp|mv|ln|install|dd)$/
+const baseName = text => text.split(/[\\/]/).pop()
+const dirName = path => path.replace(/[\\/][^\\/]*$/, '') || '/'
+const argsOf = words => words.filter(w => !w.redir && !w.fd)
+const withLit = (word, lit) => ({ ...word, parts: [{ ...word.parts[0], lit }, ...word.parts.slice(1)] })
+
+// The command's simple commands, with the code it hands to a shell (sh -c '..',
+// eval '..', sh <<EOF) read as commands too. Other quoted text and heredocs stay text.
+function codeCommands(src, depth = 0) {
+  const out = []
+  for (const c of shellCommands(src, null, true)) {
+    out.push(c)
+    if (depth > 3) continue
+    const args = argsOf(c)
+    const name = commandName(args)
+    const text = w => w.parts.map(p => p.lit ?? p.raw ?? p.sub).join('')
+    const code = []
+    if (name === 'eval') code.push(args.slice(args.findIndex(w => literal(w) === 'eval') + 1).map(text).join(' '))
+    else if (name === null || !DATA_PROGRAM.test(name) && !NOT_A_WRITER.test(name)) {
+      const sh = args.findIndex(w => SHELL.test(baseName(literal(w) ?? '')))
+      const flag = sh < 0 ? -1 : args.findIndex((w, n) => n > sh && /^-\w*c$/.test(literal(w) ?? ''))
+      if (flag > 0 && args[flag + 1]) code.push(text(args[flag + 1]))
+      else if (sh >= 0 && c.body !== undefined) code.push(c.body)
+    }
+    for (const text of code) out.push(...unsure(codeCommands(text, depth + 1)))
+  }
+  return out
+}
+
+// a{b,c} as ab and ac, for braces that are not quoted; [word] when there are none
+function braces(word) {
+  if (!word.parts.some(p => p.lit?.includes('{') && !p.q)) return [word]
+  const chars = word.parts.flatMap(p => (p.lit === undefined ? [p] : [...p.lit].map(lit => ({ lit, q: p.q }))))
+  const spell = list => {
+    for (let from = 0; from < list.length; from++) {
+      if (list[from].q || list[from].lit !== '{') continue
+      let depth = 0
+      const cuts = [from]
+      for (let n = from; n < list.length; n++) {
+        const ch = list[n].q ? '' : list[n].lit
+        if (ch === '{') depth++
+        if (ch === ',' && depth === 1) cuts.push(n)
+        if (ch === '}' && --depth === 0) {
+          if (cuts.length === 1) break
+          cuts.push(n)
+          return cuts.slice(1).flatMap((to, k) => spell([...list.slice(0, from), ...list.slice(cuts[k] + 1, to), ...list.slice(n + 1)])).slice(0, MAX_DIRS)
+        }
+      }
+    }
+    return [list]
+  }
+  return spell(chars).map(list => {
+    const parts = []
+    for (const p of list) {
+      const last = parts.at(-1)
+      if (p.lit !== undefined && last?.lit !== undefined && last.q === p.q) last.lit += p.lit
+      else parts.push({ ...p })
+    }
+    return { ...word, parts: parts.length ? parts : [{ lit: '', q: true }] }
+  })
+}
+
+// Every path a word may name. `text` null: it can't be known, `raw` is how it
+// is written; then also each text it holds if the command's own assignments
+// ran, marked `maybe`. A backslash outside quotes is an escape here: .en\v is .env.
+// `isHere`: the word is read in the folder its command runs in, so $PWD/x is ./x.
+const PWD_CALL = /^(?:\$\(\s*pwd\s*\)|`\s*pwd\s*`)$/
+async function spellings($, word, vars, at, isHere = false) {
+  const out = []
+  for (let w of braces(word)) {
+    // "$PWD/x" opens with the empty text before the $
+    const [first, ...rest] = w.parts.filter((p, n) => n > 0 || p.lit !== '')
+    if (isHere && (first?.name === 'PWD' ? !vars.has('PWD') : PWD_CALL.test(first?.sub ?? ''))) w = { ...w, parts: [{ lit: '.', q: true }, ...rest] }
+    const plain = { ...w, parts: w.parts.map(p => (p.lit !== undefined && !p.q ? { ...p, lit: p.lit.replace(/\\(.)/g, '$1') } : p)) }
+    const texts = await expand($, plain, vars, at)
+    if (texts) out.push(...texts.map(text => ({ text })))
+    else {
+      const ran = new Map([...vars].map(([name, v]) => [name, { words: v.words.filter(Boolean), sureAt: v.words.some(Boolean) ? -1 : Infinity }]))
+      const maybe = (await expand($, plain, ran, at)) ?? []
+      out.push({ text: null, raw: unquoted(w.raw) }, ...maybe.map(text => ({ text, maybe: true })))
+      // F=$(..)/.env, then > $F: the name shows where F is set
+      for (const v of (isHere && vars.get(w.parts.at(-1)?.name)?.words) || []) {
+        if (v && !(await expand($, v, ran, at))) out.push({ text: null, raw: v.parts.map(p => p.lit ?? p.raw ?? p.sub).join('') })
+      }
+    }
+  }
+  return out
+}
+
+// The .env a path's last part is, or may be: .env* and .e* are taken as .env.
+// null for any other file.
+function envName(text) {
+  const base = baseName(text)
+  return isEnvFile(base) ? base : /^\.(?:e(?:nv?)?)?[*?[]|^\.env\S*[*?[]/.test(base) ? '.env' : null
+}
+// The same for a path that can't be known as a whole: $DIR/.env, ${OUT:-.env}
+function rawEnvName(raw) {
+  const m = raw.match(/(?:^|[\\/\s:=-])(\.env[\w.-]*)\}?$/)
+  return m && isEnvFile(m[1]) ? m[1] : null
+}
+
+// The files a simple command writes, as far as its words show them:
+// { word, append, how }, with `from` (a source whose name is kept) when word is
+// a folder: `folder` 'yes', or 'ask' when only the disk can tell.
+function writesOf(c) {
+  const out = c.filter(w => w.redir).map(word => ({ word, append: word.redir === '>>', how: 'redirect' }))
+  const args = argsOf(c)
+  const name = commandName(args)
+  if (name === 'sed' || name === 'gsed' || name === 'perl') {
+    const rest = args.slice(args.findIndex(w => baseName(literal(w) ?? '') === name) + 1)
+    if (rest.some(w => (name === 'perl' ? /^-[A-Za-z0]*i/ : /^(?:-[nErsuz]*i|--in-place)/).test(literal(w) ?? ''))) {
+      const files = rest.filter(w => !literal(w)?.startsWith('-'))
+      out.push(...files.map(word => ({ word, append: false })))
+      // -i.bak (on a Mac also -i .bak) leaves the old text beside it, as .env.bak
+      const at = rest.findIndex(w => /^(?:-\w*i|--in-place)/.test(literal(w) ?? ''))
+      const kept = literal(rest[at]).match(/^(?:-\w*?i|--in-place=?)(.*)$/)[1] || literal(rest[at + 1] ?? { parts: [] })
+      if (/^\.[\w.-]+$/.test(kept ?? '')) out.push(...files.map(w => ({ word: { ...w, parts: [...w.parts, { lit: kept, q: true }] }, append: false })))
+    }
+    // sed's own w command and s///w flag write a file, named to the end of the line
+    if (name !== 'perl') {
+      for (const w of rest) {
+        for (const m of (literal(w) ?? '').matchAll(/w[ \t]+([^\n;}]+)/g)) {
+          const lit = m[1].trim()
+          if (isEnvFile(lit)) out.push({ word: { parts: [{ lit, q: true }], raw: lit }, append: false })
+        }
+      }
+    }
+    return out
+  }
+  if (name === null || DATA_PROGRAM.test(name) || NOT_A_WRITER.test(name)) return out
+  if (OUTPUT_OPTION.test(name)) {
+    // -o .env, -qO .env, --output .env, -out .env, or in one word
+    for (const [n, w] of args.entries()) {
+      const m = w.parts[0]?.lit?.match(/^(?:-[A-Za-z]*[oO]|--?out(?:put)?(?:-document)?)(=|$)/)
+      const joined = literal(w)?.match(/^-[A-Za-z]{0,9}?[oO]((?:[^-].*\/)?\.env.*)$/)?.[1]
+      if (joined) out.push({ word: withLit(w, joined), append: false })
+      else if (m) out.push({ word: m[1] ? withLit(w, w.parts[0].lit.slice(m[0].length)) : args[n + 1] ?? w, append: false })
+    }
+    return out
+  }
+  // tee, cp ... as the program, or behind one that runs it (timeout 5 cp, xargs cp)
+  const at = args.findIndex(w => WRITER.test(baseName(literal(w) ?? '')))
+  if (at < 0) return out
+  const writer = baseName(literal(args[at]))
+  const files = []
+  let append = false
+  let into = null
+  let noFolder = false
+  const valued = { touch: /^-[acfhm]*[rtdA]$|^--(?:reference|date)$/, truncate: /^-[co]*[sr]$|^--(?:size|reference)$/, install: /^-[bCcDdpSsTv]*[mogBf]$|^--(?:mode|owner|group|suffix)$/ }[writer]
+  for (let n = at + 1; n < args.length; n++) {
+    const t = literal(args[n])
+    if (writer === 'dd') {
+      const lit = args[n].parts[0]?.lit
+      if (lit?.startsWith('of=')) files.push(withLit(args[n], lit.slice(3)))
+    } else if (t === '--') {
+      files.push(...args.slice(n + 1))
+      break
+    } else if (!t?.startsWith('-') || t === '-') files.push(args[n])
+    else if (valued?.test(t)) n++
+    else if (writer === 'tee') append ||= /^(?:-[ip]*a|--append)/.test(t)
+    else if (/^(?:cp|mv|ln|install)$/.test(writer)) {
+      if (/^-[A-Za-z]*t$|^--target-directory$/.test(t)) into = args[++n] ?? null
+      else if (t.startsWith('--target-directory=')) into = withLit(args[n], t.slice(19))
+      else if (/^-[A-Za-z]*T|^--no-target-directory$/.test(t)) noFolder = true
+    }
+  }
+  if (!/^(?:cp|mv|ln|install)$/.test(writer)) return [...out, ...files.map(word => ({ word, append }))]
+  // braces first: cp .env{.example,} is cp .env.example .env
+  const all = files.flatMap(braces)
+  const here = { parts: [{ lit: '.', q: true }], raw: '.' }
+  const target = into ?? (writer === 'ln' && all.length === 1 ? here : all.at(-1))
+  if (!target) return out
+  const sources = into || target === here ? all : all.slice(0, -1)
+  if (!into && target !== here) out.push({ word: target, append: false })
+  if (!noFolder) {
+    const isFolder = into || target === here || sources.length > 1 || /(?:^|[\\/])\.{0,2}$/.test(target.parts.at(-1)?.lit ?? 'x')
+    for (const from of sources) out.push({ word: target, from, folder: isFolder ? 'yes' : 'ask', append: false })
+  }
+  return out
+}
+
+// The text a simple command writes to its redirection, when the words show it
+// for sure; null when not. A backslash in echo means something else in zsh.
+function printed(c) {
+  const args = argsOf(c)
+  const texts = args.map(literal)
+  if (texts.includes(null) || args.some(w => /[*?[{~]/.test(w.parts.map(p => (p.q ? '' : p.lit)).join('')))) return null
+  const [name, ...rest] = texts
+  if (name === 'cat') return rest.length === 0 && c.body !== undefined && (c.bodyQuoted || !/[$`\\]/.test(c.body)) ? c.body : null
+  if (name === 'echo') return rest.some(t => t.includes('\\') || /^-/.test(t)) ? null : rest.join(' ') + '\n'
+  if (name !== 'printf' || !rest.length) return null
+  const [format, ...values] = rest
+  if (format === '%s\\n' && values.length) return values.map(v => v + '\n').join('')
+  return values.length || /%|\\[^n]|\\$/.test(format) ? null : format.replace(/\\n/g, '\n')
+}
+
+// Whether a .gitignore's text surely ignores the file `name`, right beside it or
+// (`isBelow`) in a folder under it: the last line that matches decides. A line
+// not understood never helps.
+function ignores(text, name, isBelow) {
+  for (const line of text.split('\n').map(l => l.replace(/[ \r]+$/, '')).reverse()) {
+    if (!line || line.startsWith('#')) continue
+    const isNegated = line.startsWith('!')
+    const pattern = line.slice(isNegated ? 1 : 0).replace(isBelow ? /^\*\*\// : /^(?:\*\*)?\//, '')
+    if (/[\\[]/.test(pattern) || isLongGlob(pattern) || (isBelow && /\/./.test(pattern))) {
+      if (isNegated) return false
+    } else if (!pattern.includes('/') && globPattern(pattern, '[^/]*').test(name)) return !isNegated
+  }
+  return false
+}
+// Many * in one pattern could make the regex below take very long
+const isLongGlob = glob => glob.split(/\*+/).length > 6
+function globPattern(glob, star, tail = '') {
+  const body = glob.split(/(\*+|\?|\[[^\]]*\])/).map((t, n) => (n % 2 ? (t[0] === '*' ? star : '.') : t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('')
+  return new RegExp(`^${body}${tail}$`, 'i')
+}
+
+// What a git call stages: { tracked } only files git knows already, { paths }
+// the words it names (null: the whole tree), { forced } ignored files too,
+// { strange } settings that make git look elsewhere. null when it stages nothing.
+function stageOf(c) {
+  const args = argsOf(c)
+  const program = commandName(args)
+  const git = args.findIndex(w => /(^|[\\/])git(\.exe)?$/i.test(literal(w) ?? ''))
+  if (git < 0 || (program !== 'git' && program !== null && (DATA_PROGRAM.test(program) || NOT_A_WRITER.test(program)))) return null
+  let strange = args.slice(0, git).some(w => /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|CONFIG\w*)$/.test(assignmentOf(w)?.[1] ?? ''))
+  let forced = false
+  let k = git + 1
+  for (; k < args.length; k++) {
+    const t = literal(args[k])
+    if (t === '-c') forced ||= !PLAIN_CONFIG.test(args[++k]?.parts[0]?.lit ?? '')
+    else if (t === '-C') k++
+    else if (/^-c./.test(t ?? '')) forced = true
+    else if (/^--(?:git-dir|work-tree|namespace|config-env)\b/.test(t ?? '')) {
+      strange = true
+      if (GIT_VALUE_LONG_OPT.test(t)) k++
+    } else if (GIT_VALUE_LONG_OPT.test(t ?? '')) k++
+    else if (!(t ?? args[k].parts[0]?.lit ?? '').startsWith('-')) break
+  }
+  const sub = literal(args[k] ?? { parts: [] })
+  const isAdd = sub === 'add' || sub === 'stage'
+  if (!isAdd && sub !== 'commit') return null
+  let whole = false
+  let tracked = !isAdd
+  const paths = []
+  for (k++; k < args.length; k++) {
+    const t = literal(args[k])
+    if (t === '--') {
+      paths.push(...args.slice(k + 1))
+      break
+    }
+    if (t === null || !t.startsWith('-') || t === '-') paths.push(args[k])
+    else if (t === '--dry-run') return null
+    else if (t.startsWith('--pathspec-from-file')) whole = true
+    else if (isAdd) {
+      if (/^--(?:al|no-ignore-r)|^-[A-Za-z]*A/.test(t)) whole = true
+      else if (/^--(?:up|ren|pat|int|ed)|^-[A-Za-z]*[upie]/.test(t)) whole = tracked = true
+      if (/^--f|^-[A-Za-z]*f/.test(t)) forced = true
+      if (/^-[A-Za-z]*n/.test(t)) return null
+    } else if (/^--(?:all|interactive|patch)$/.test(t)) whole = true
+    else if (/^--(?:message|file|reuse-message|reedit-message|template|author|date|cleanup|fixup|squash|trailer)$/.test(t)) k++
+    else if (/^-[A-Za-z]/.test(t)) {
+      // -am "text": the letters up to the first one that takes the rest as its value
+      const m = t.match(/^-([^mFCctSu]*)([mFCctSu]?)(.*)$/)
+      if (/[ap]/.test(m[1])) whole = true
+      if (/[mFCct]/.test(m[2]) && !m[3]) k++
+    }
+  }
+  // xargs git add: the names come in on stdin
+  if (args.slice(0, git).some(w => baseName(literal(w) ?? '') === 'xargs')) return { tracked, paths: null, forced, strange }
+  if (!whole && !paths.length) return null
+  return { tracked, paths: paths.length ? paths : null, forced, strange }
+}
+
+// Whether command `i` has surely run, and worked, if command `j` runs: it runs
+// for sure (`isSure` is the grep before a || below), or only && lies between them
+function surelyBefore(cmds, i, j, isSure = false) {
+  const c = cmds[i]
+  if (i >= j || !c.top || c.inner || c.sub) return false
+  if (c.sure || isSure) return true
+  if (c.prev === '||') return false
+  for (let k = i; k < j; k++) {
+    if (cmds[k].sub && !cmds[k].inner) continue // $( ) in a word
+    if (cmds[k].inner || !cmds[k].atLevel || cmds[k].op !== '&&') return false
+  }
+  return true
+}
+
+const TEMP_CALL = /^(?:\$\(|`)\s*mktemp\s+-d\s*[)`]$/
+const IN_NO_REPO = /is outside repository|^fatal: Invalid path|beyond a symbolic link|is in submodule/m
+
+// Why a command that writes a .env and stages broadly after it must be stopped:
+// { why, isSure }, not sure when git could not be asked; null when it need not be
+async function madeEnvReason($, cmd) {
+  const cmds = codeCommands(cmd)
+  const stages = cmds.flatMap((c, at) => {
+    const stage = stageOf(c)
+    return stage ? [{ ...stage, at }] : []
+  })
+  if (!stages.length) return null
+  const vars = assignments(cmds, true)
+  let cwd = ''
+  try { cwd = await $.session.cwd() } catch {}
+  // T=$(mktemp -d) is a new folder outside every repository, F=$PWD/x lies in the
+  // session's folder as long as nothing moves
+  const isTemp = /\bTMPDIR\b/.test(cmd) ? () => false : p => TEMP_CALL.test(p.sub ?? '')
+  const isStill = cwd && !vars.has('PWD') && !/\b(?:cd|pushd|popd)\b/.test(cmd)
+  const known = p => (isTemp(p) ? { lit: '/tmp/mktemp', q: true } : isStill && (p.name === 'PWD' || PWD_CALL.test(p.sub ?? '')) ? { lit: cwd, q: true } : p)
+  for (const v of vars.values()) v.words = v.words.map(w => w && { ...w, parts: w.parts.map(known) })
+  const windows = await isWindows($)
+
+  // Which loop a command stands in: there, what is written later is staged in
+  // the next round. A function may be called anywhere, so then no order holds.
+  let open = 0
+  let loop = 0
+  const loops = cmds.map(c => {
+    for (const w of c) {
+      const t = literal(w) ?? ''
+      if (/^(?:for|while|until|select)$/.test(t)) {
+        if (!open++) loop++
+        break
+      }
+      if (t === 'done') {
+        open = Math.max(0, open - 1)
+        break
+      }
+      if (!/^(?:then|do|else|elif|if|!|time|\{)$/.test(t)) break
+    }
+    return open ? loop : 0
+  })
+  const anyOrder = cmds.some(c => literal(c[0]) === 'function' || (c.op === '(' && c.filter(w => !LEADS.test(literal(w) ?? '')).length === 1 && !c.some(isAssignment)))
+  const isBefore = (i, j) => i <= j || anyOrder || (loops[i] > 0 && loops[i] === loops[j])
+
+  const envs = []
+  const ignoreFiles = [] // each change to a .gitignore: { at, text of its path, content }
+  for (const [at, c] of cmds.entries()) {
+    for (const w of writesOf(c)) {
+      const targets = await spellings($, w.word, vars, at, true)
+      if (w.from) {
+        const sources = (await spellings($, w.from, vars, at)).flatMap(s => (s.text === null ? rawEnvName(s.raw) : envName(s.text)) ?? [])
+        for (const name of sources) {
+          for (const t of targets) envs.push({ at, name, path: t.text === null ? null : join(t.text, name), folder: w.folder === 'ask' && t.text !== null ? t.text : null })
+        }
+        continue
+      }
+      for (const t of targets) {
+        const name = t.text === null ? rawEnvName(t.raw) : envName(t.text)
+        if (name) envs.push({ at, name, path: t.text === null ? null : t.text.replace(/[^\\/]*$/, '') + name, folder: null })
+        else if (baseName(t.text ?? t.raw) === '.gitignore' && commandName(argsOf(c)) !== 'touch') ignoreFiles.push({ at, path: t.text, append: w.append, content: w.how === 'redirect' && !t.maybe ? printed(c) : null })
+      }
+    }
+    // rm, mv or git checkout of a .gitignore: its text is not known after that
+    const args = argsOf(c)
+    const name = commandName(args)
+    if (name === 'rm' || name === 'mv' || (name === 'git' && !/^(?:add|stage|commit|status|diff|log|show|ls-files|check-ignore)$/.test(gitSub(args) ?? ''))) {
+      for (const w of args) for (const t of await spellings($, w, vars, at)) if (baseName(t.text ?? t.raw) === '.gitignore') ignoreFiles.push({ at, path: t.text, append: false, content: null })
+    }
+  }
+  if (!envs.length) return null
+
+  const native = path => (windows ? fromMsys(path) : path)
+  // A path as the disk has it; null when it can't be known
+  const full = (dir, text) => {
+    const path = text === null ? null : join(dir, text)
+    if (typeof path !== 'string') return null
+    return isAbsolute(path) ? lexical(native(path)) : cwd ? lexical(join(native(cwd), path)) : null
+  }
+  const asked = new Map()
+  // check-ignore reads a path as it is and refuses to run with literal pathspecs;
+  // ls-files would take the [id] of a folder name as a glob without them
+  const git = (dir, args) => {
+    const id = JSON.stringify([dir, args])
+    if (!asked.has(id)) asked.set(id, $.process.run(['git', ...(dir ? ['-C', native(dir)] : []), ...args], { env: { ...ENGLISH, GIT_LITERAL_PATHSPECS: args[0] === 'ls-files' ? '1' : '0' } }))
+    return asked.get(id)
+  }
+
+  // Whether the stage's words take the file in
+  const covers = async (stage, dir, file) => {
+    if (!stage.paths) return true
+    const top = path => path.split('/')[1]
+    for (const w of stage.paths) {
+      for (const { text } of await spellings($, w, vars, stage.at)) {
+        const path = text === null || text.startsWith(':') ? null : full(dir, text)
+        // Two spellings of one place (/tmp and /private/tmp) can't be compared
+        if (path === null || top(path) !== top(file)) return true
+        if (isLongGlob(path)) return true
+        if (/[*?[]/.test(path) ? globPattern(path, '.*', '(?:/.*)?').test(file) : (file + '/').toLowerCase().startsWith(path.replace(/\/$/, '').toLowerCase() + '/')) return true
+      }
+    }
+    return false
+  }
+
+  // Whether the stage names only files that are there: no folder, no glob
+  const namesFiles = async (stage, dir) => {
+    for (const w of stage.paths ?? [null]) {
+      for (const { text } of w ? await spellings($, w, vars, stage.at) : [{ text: null }]) {
+        const path = text === null || /^:|[*?[]/.test(text) ? null : full(dir, text)
+        try { if (path === null || isEnvFile(path) || (await $.fs.stat(path)).kind !== 'file') return false } catch { return false }
+      }
+    }
+    return true
+  }
+
+  // The .gitignore the command writes that is nearest above the file, in the same
+  // repository; null when one it does not write lies nearer and may say otherwise
+  const nearestIgnore = async (trace, before, file, dir) => {
+    const written = new Set(before.flatMap(f => trace.at[f.at].map(d => full(d, f.path))))
+    for (let folder = dirName(file); ; folder = dirName(folder)) {
+      const path = folder.replace(/\/$/, '') + '/.gitignore'
+      if (written.has(path)) {
+        const isBeside = folder === dirName(file)
+        return isBeside || [0, 1].includes((await git(dir, ['check-ignore', '-q', '--', path])).exitCode) ? path : null
+      }
+      try { if (await $.fs.exists(path)) return null } catch { return null }
+      if (folder === dirName(folder)) return null
+    }
+  }
+
+  // What the command itself does to .gitignore files before the stage: `covers`
+  // the .env for sure, `keeps` an ignore that git reports now
+  const ignoring = async (trace, env, file, stage, dir) => {
+    const before = ignoreFiles.filter(f => isBefore(f.at, stage.at))
+    const own = await nearestIgnore(trace, before, file, dir)
+    const same = (a, b) => trace.at[a].map(key).join('\n') === trace.at[b].map(key).join('\n')
+    const texts = new Map()
+    let keeps = true
+    // git clean, stash and reset may take a new .gitignore away again
+    let isSure = !anyOrder && !cmds.some((c, at) => isBefore(at, stage.at) && commandName(argsOf(c)) === 'git' && /^(?:clean|stash|reset)$/.test(gitSub(argsOf(c)) ?? ''))
+    for (const f of before) {
+      for (const dir of trace.at[f.at]) {
+        const path = full(dir, f.path)
+        if (path === null) {
+          keeps = isSure = false
+          continue
+        }
+        if (!texts.has(path)) {
+          try { texts.set(path, (await $.fs.exists(path)) ? String(await $.fs.read(path)) : '') } catch { texts.set(path, null) }
+        }
+        const old = texts.get(path)
+        const now = f.content === null || (f.append && old === null) ? null : f.append ? old + f.content : f.content
+        if (!f.append || now === null || (old !== '' && !old.endsWith('\n') && !f.content.startsWith('\n')) || /^!/m.test(f.content)) keeps = false
+        texts.set(path, now)
+        if (path !== own) continue
+        // grep -q .env .gitignore || echo .env >> .gitignore: the echo runs when
+        // the file as it stands holds no .env
+        const prev = f.at > 0 ? cmds[f.at - 1] : null
+        const isFallback = cmds[f.at].prev === '||' && prev.sure && !prev.inner && old !== null && !old.includes('env') &&
+          commandName(argsOf(prev)) === 'grep' && argsOf(prev).some(w => isEnvFile((literal(w) ?? '').replace(/[\\^$]/g, ''))) &&
+          argsOf(prev).some(w => baseName(literal(w) ?? '') === '.gitignore')
+        if (!surelyBefore(cmds, f.at, stage.at, isFallback) || !(trace.at[f.at].length === 1 || same(f.at, env.at))) isSure = false
+      }
+    }
+    const text = texts.get(own)
+    return { keeps, isBeside: own !== null && dirName(own) === dirName(file), covers: isSure && typeof text === 'string' && ignores(text, env.name, dirName(own) !== dirName(file)) }
+  }
+
+  const inits = cmds.flatMap((c, at) => (commandName(argsOf(c)) === 'git' && /^(?:init|clone)$/.test(gitSub(argsOf(c)) ?? '') ? [at] : []))
+  const removes = []
+  for (const [at, c] of cmds.entries()) {
+    const args = argsOf(c)
+    // rm -i may be told to keep it
+    if (literal(args[0] ?? { parts: [] }) === 'rm' && !args.some(w => /^-\w*[iI]|^--int/.test(literal(w) ?? ''))) removes.push({ at, texts: (await Promise.all(args.slice(1).map(w => spellings($, w, vars, at)))).flat().filter(s => !s.maybe).map(s => s.text) })
+  }
+
+  // First as if every cd that surely runs works, then also where a failed one leaves the rest
+  const places = new Set()
+  for (const cdsWork of [true, false]) {
+    const trace = { cmds, at: [], git: [] }
+    await gitDirs($, cmd, cdsWork, trace)
+    for (const env of envs) {
+      for (const stage of stages.filter(s => isBefore(env.at, s.at))) {
+        for (const from of trace.at[env.at]) {
+          const file = full(from, env.path)
+          if (env.folder !== null) {
+            const folder = full(from, env.folder)
+            let kind = 'other'
+            try { kind = (await $.fs.stat(folder)).kind } catch {}
+            if (kind !== 'dir') continue
+          }
+          if (file !== null && !anyOrder && removes.some(r => r.at > env.at && surelyBefore(cmds, r.at, stage.at) &&
+            trace.at[r.at].every(d => r.texts.some(t => t !== null && full(d, t) === file)))) continue
+          for (const dir of trace.git[stage.at] ?? trace.at[stage.at]) {
+            const broad = stage.tracked ? 'alle geänderten Dateien' : 'breit Dateien'
+            const start = `Angehalten: Dieser Befehl schreibt ${env.name} und nimmt danach ${broad} in Git auf.`
+            const next = `Nächster Schritt: ${env.name} zuerst in .gitignore eintragen, dann git add in einem eigenen Aufruf, oder nur einzelne Dateien nennen.`
+            const unsure = why => ({ isSure: false, why: `${start} Ob Git die Datei ignoriert, ist nicht prüfbar. ${next} this command writes ${env.name} and then stages broadly, and the guard could not check whether git ignores it (${why}).` })
+            if (file === null && typeof dir === 'string' && (await namesFiles(stage, dir))) continue
+            if (typeof dir !== 'string' || file === null) return unsure(typeof dir !== 'string' ? `couldn't resolve \`${dir.unresolved}\`` : "couldn't resolve where the file goes")
+            if (cdsWork) places.add(dir)
+            if (!(await covers(stage, dir, file))) continue
+            if (stage.strange) return unsure('GIT_DIR, --git-dir or --work-tree points git elsewhere')
+            const ignored = await git(dir, ['check-ignore', '-q', '--', file])
+            const said = String(ignored.stderr || '')
+            if (ignored.exitCode === 128 && IN_NO_REPO.test(said)) continue
+            const isNoRepo = isNotARepo(ignored) || isMissing(ignored)
+            if (isNoRepo && !places.has(dir)) continue
+            const isRead = ignored.exitCode === 0 || ignored.exitCode === 1
+            // An ignored file that git tracks already is staged all the same
+            const list = isNoRepo ? null : await git(dir, ['ls-files', '-z', '--', file])
+            const isTracked = list !== null && (list.exitCode !== 0 || list.stdout !== '')
+            if (stage.tracked && isRead && !isTracked) continue
+            const own = await ignoring(trace, env, file, stage, dir)
+            // git init in a folder of this repository: the .gitignore around it no longer counts there
+            if (isRead && !(own.covers && own.isBeside) && inits.some(at => isBefore(at, stage.at)) && String((await git(dir, ['rev-parse', '--show-cdup'])).stdout).trim() !== '') {
+              return unsure('git init makes a new repository there')
+            }
+            if (!stage.forced && ignored.exitCode === 0 && (own.keeps || own.covers)) continue
+            if (!stage.forced && !isTracked && own.covers) continue
+            if (!isRead) return unsure(said.trim().split('\n')[0] || 'git failed')
+            const about = ignoreFiles.length && !stage.forced ? ' Ob die .gitignore aus demselben Befehl die Datei abdeckt, ist nicht sicher.' : ''
+            return { isSure: true, why: `${start}${about} ${next} this command writes ${env.name} and then stages it. Put it in .gitignore first and stage in a separate call.` }
+          }
+        }
+      }
+    }
+  }
+  return null
+}
+
 // Why a Bash command must be blocked: it stages or commits a .env file
 export async function commitBlockReason($, cmd) {
   if (addsEnvFile(cmd)) {
     return 'Eine .env gehört nicht in Git. staging a .env file is blocked.'
   }
-  if (!gitRuns(cmd, 'commit')) return ''
+  // A .env this command makes itself, before it stages: no listing shows it yet
+  const made = /git/i.test(cmd) ? await madeEnvReason($, cmd) : null
+  if (made?.isSure) return made.why
+  // Where git could not say, its own trouble with the commit is named first
+  return (gitRuns(cmd, 'commit') && (await listedEnvReason($, cmd))) || made?.why || ''
+}
+
+// Why a commit must be stopped for what is in the repository now, or could not be read
+async function listedEnvReason($, cmd) {
   // The index is read before the command runs. If the same command stages
   // (git add ... && git commit, or commit -a), count what it could stage too:
   // every changed or untracked file git does not ignore.
