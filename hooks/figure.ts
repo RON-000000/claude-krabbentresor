@@ -4,6 +4,7 @@ export const POSES = {
   laufen: 'führt aus', testen: 'testet', packen: 'packt ein', reden: 'gibt weiter', planen: 'plant', zaubern: 'nutzt ein Werkzeug',
   bewachen: 'passt auf', wegschauen: 'schaut weg',
   kasse: 'steht an der Kasse', frieren: 'ist eingefroren',
+  retten: 'sichert', stoppen: 'hält an', merken: 'merkt sich etwas', lotsen: 'weist den Weg', funken: 'funkt',
   warten: 'wartet', kaffee: 'macht Pause', schlafen: 'döst',
   ziel: 'fertig', pokal: 'fertig', konfetti: 'fertig', fehler: 'Fehler', aufgeben: 'abgebrochen',
 } as const
@@ -186,6 +187,11 @@ export function figure(pose: Pose, outfit: Outfit, motion = true): string {
       // The ice goes over everything, hat and all, so it is drawn last.
       front = `<g opacity=".5">${r(1, 0, 14, 13, '#a9dcf3')}</g>${r(1, 0, 14, 0.5, '#e3f5fd')}${r(1, 0.5, 0.5, 12.5, '#e3f5fd')}${r(14.5, 0.5, 0.5, 12.5, '#7dbcdc')}${r(1.5, 12.5, 13, 0.5, '#7dbcdc')}${art(['....w', '...w.', '..w..', '.w...', 'w....'], 2.25, 1.25)}${art(['..w', '.w.', 'w..'], 12.25, 9.5)}`
       break
+    case 'retten': arms = left; face = eyes.open(0.25); front = `<g class="wave">${raised}${art(['..rrww..', '.rrrwww.', 'rrr..www', 'rr....ww', 'ww....rr', 'www..rrr', '.wwwrrr.', '..wwrr..'], 12.5, 1)}</g>`; break
+    case 'stoppen': arms = left; front = `<g class="wave">${raised}${art(['..rrrrr..', '.rrrrrrr.', 'rrrrrrrrr', 'rwwwwwwwr', 'rwwwwwwwr', 'rrrrrrrrr', '.rrrrrrr.', '..rrrrr..', '....s....', '....s....', '....s....'], 12, -2)}</g>`; break
+    case 'merken': face = eyes.open(0.25, 0.5); front = art(['yyyyyyyy', 'ywwwwwwy', 'ywsssswy', 'ywwwwwwy', 'ywssswwy', 'ywwwwwwy', 'yyyyyyyy'], 13, 8.5) + `<g class="tw0">${art(['.r.r.', 'rrrrr', 'rrrrr', '.rrr.', '..r..'], 14, 4.5)}</g>`; break
+    case 'lotsen': face = eyes.open(0.5); front = art(['..rrr..', '..yyy..', '.kkkkk.', '..www..', '..rrr..', '..www..', '..rrr..', '.wwwww.', '.rrrrr.', 'kkkkkkk'], 14, 8) + `<g class="glow">${r(12, 8.6, 2.6, 0.5, '#f2c14e')}${r(16.6, 8.6, 2.6, 0.5, '#f2c14e')}</g>`; break
+    case 'funken': face = eyes.open(0.25); mood = 'up'; front = art(['....k', '....k', '.kkkk', '.kggk', '.kkkk', '.krkk', '.kkkk'], 13, 6) + `<g class="tw0">${art(['cc.', '..c', '..c'], 16.5, 4)}</g><g class="tw1">${art(['ccc.', '...c', '...c', '...c'], 17, 2)}</g>`; break
     case 'warten':
       face = eyes.open(0.5)
       arms = left
