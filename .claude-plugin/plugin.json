@@ -1,7 +1,7 @@
 {
   "name": "krabbentresor",
-  "version": "0.1.1",
-  "description": "Claude benutzt API-Schlüssel, ohne sie zu sehen: Eine Krabbe nimmt sie im verdeckten Feld entgegen, legt sie in .env ab und verhindert, dass sie in den Chat oder in einen Commit geraten. Fork von secret-box.",
+  "version": "0.2.0",
+  "description": "Claude benutzt API-Schlüssel, ohne sie zu sehen: Eine Krabbe nimmt sie im verdeckten Feld entgegen, legt sie in .env ab oder gibt sie direkt an einen Befehl weiter und verhindert, dass sie in den Chat oder in einen Commit geraten. Fork von secret-box.",
   "author": {
     "name": "RON-000000"
   },
